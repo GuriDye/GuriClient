@@ -49,6 +49,561 @@ jobs:
               "commit c1755d21, on 2026-12-24.\nChanges: project/mod display name, visible translation text, "
               "/hutao command alias.\nLicense: GPL-3.0-or-later (see LICENSE and LICENSES/).\n", encoding="utf-8")
           PY
+      - name: add lowball helper
+        working-directory: src
+        run: |
+          cat > src/main/kotlin/features/inventory/LowballHelper.kt <<'KOTLIN'
+          package moe.nea.firmament.features.inventory
+
+          import java.util.concurrent.ConcurrentHashMap
+          import kotlin.io.path.createDirectories
+          import kotlin.io.path.exists
+          import kotlin.io.path.getLastModifiedTime
+          import kotlin.io.path.readText
+          import kotlin.io.path.writeText
+          import kotlin.jvm.optionals.getOrNull
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.future.await
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.sync.Mutex
+          import kotlinx.coroutines.sync.withLock
+          import kotlinx.serialization.Serializable
+          import kotlinx.serialization.json.Json
+          import kotlinx.serialization.serializer
+          import io.github.moulberry.repo.data.NEUCraftingRecipe
+          import io.github.moulberry.repo.data.NEUForgeRecipe
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+          import net.minecraft.network.chat.Component
+          import net.minecraft.world.inventory.ChestMenu
+          import net.minecraft.world.item.ItemStack
+          import moe.nea.firmament.Firmament
+          import moe.nea.firmament.annotations.Subscribe
+          import moe.nea.firmament.events.ScreenRenderPostEvent
+          import moe.nea.firmament.repo.HypixelStaticData
+          import moe.nea.firmament.repo.ReforgeStore
+          import moe.nea.firmament.repo.RepoManager
+          import moe.nea.firmament.util.FirmFormatters
+          import moe.nea.firmament.util.MC
+          import moe.nea.firmament.util.SkyblockId
+          import moe.nea.firmament.util.extraAttributes
+          import moe.nea.firmament.util.getReforgeId
+          import moe.nea.firmament.util.mc.accessor
+          import moe.nea.firmament.util.mc.displayNameAccordingToNbt
+          import moe.nea.firmament.util.net.HttpUtil
+          import moe.nea.firmament.util.petData
+          import moe.nea.firmament.util.skyBlockId
+          import moe.nea.firmament.util.skyblock.Rarity
+          import moe.nea.firmament.util.unformattedString
+
+          /**
+           * HuTaoClient: shows prices and a suggested lowball offer for items the other player puts in a trade.
+           * Information only, it never clicks or sends anything. Median prices provided by SkyCofl.
+           */
+          object LowballHelper {
+          	/** Discount below value, in percent. 12 to 15 means: offer 85% to 88% of the value. */
+          	@Serializable
+          	data class Range(val min: Double, val max: Double)
+
+          	@Serializable
+          	data class Rates(
+          		val enabled: Boolean = true,
+          		val items: Map<String, Range> = defaultItems,
+          		val categories: Map<String, Range> = defaultCategories,
+          		/** Ordinary items below this value use "cheap", the rest "normal". */
+          		val cheapLimit: Double = 500_000_000.0,
+          		/** Ordinary items with at least this SkyCofl sales volume use "popular". */
+          		val popularVolume: Double = 10.0,
+          		/** Skins and rare items from this value are judged by profit per trade, not percent. */
+          		val profitLimit: Double = 1_000_000_000.0,
+          		/** Coins you want to earn on such a trade, for example 50000000. 0 shows no offer. */
+          		val profitPerTrade: Double = 0.0,
+          		/** SkyBlock ids you always want treated as rare. */
+          		val rareItems: List<String> = listOf(),
+          	)
+
+          	/** WITHER_IMPACT means a Necron's Blade weapon with all three wither scrolls. */
+          	private val defaultItems = mapOf(
+          		"WITHER_IMPACT" to Range(7.0, 7.0),
+          		"GOLDEN_DRAGON" to Range(8.0, 8.0),
+          		"NECRON_HANDLE" to Range(7.0, 7.0),
+          		"DARK_CLAYMORE" to Range(8.0, 8.0),
+          		"TERMINATOR" to Range(7.0, 7.0),
+          	)
+
+          	private val necronBlades = setOf("NECRON_BLADE", "HYPERION", "VALKYRIE", "ASTRAEA", "SCYLLA")
+          	private val witherScrolls = setOf("IMPLOSION_SCROLL", "SHADOW_WARP_SCROLL", "WITHER_SHIELD_SCROLL")
+
+          	private fun hasWitherImpact(id: String, stack: ItemStack): Boolean {
+          		if (id !in necronBlades) return false
+          		val scrolls = stack.accessor().extraAttributes.getList("ability_scroll").getOrNull() ?: return false
+          		val applied = (0 until scrolls.size).mapNotNull { scrolls.getString(it).getOrNull() }
+          		return applied.containsAll(witherScrolls)
+          	}
+
+          	private val defaultCategories = mapOf(
+          		"popular" to Range(8.0, 8.0),
+          		"normal" to Range(10.0, 15.0),
+          		"cheap" to Range(15.0, 30.0),
+          		"skin" to Range(15.0, 30.0),
+          		// Offer 40% to 50% of market price.
+          		"inferno_minion" to Range(50.0, 60.0),
+          		"rune" to Range(15.0, 30.0),
+          		"dye" to Range(15.0, 30.0),
+          		"drill" to Range(10.0, 20.0),
+          		"divan" to Range(10.0, 12.0),
+          		"farming_tool" to Range(50.0, 60.0),
+          		"farming_armor" to Range(10.0, 15.0),
+          		"fishing_rod" to Range(10.0, 15.0),
+          		"fishing_armor" to Range(12.0, 15.0),
+          		"slayer" to Range(12.0, 20.0),
+          		"dyed_dungeon_armor" to Range(15.0, 25.0),
+          		"talisman_cheap" to Range(15.0, 25.0),
+          		"talisman_expensive" to Range(8.0, 12.0),
+          	)
+
+          	private val json = Json { prettyPrint = true; encodeDefaults = true; ignoreUnknownKeys = true }
+          	private var rates = Rates()
+          	private var ratesStamp = -1L
+          	private var lastCheck = 0L
+          	private var configError = false
+
+          	/** config/hutaoclient-rates.json, re-read within 2 seconds after you save it. */
+          	private fun loadRates() {
+          		val now = System.currentTimeMillis()
+          		if (now - lastCheck < 2000) return
+          		lastCheck = now
+          		try {
+          			val path = MC.instance.gameDirectory.toPath().resolve("config").resolve("hutaoclient-rates.json")
+          			if (!path.exists()) {
+          				path.parent.createDirectories()
+          				path.writeText(json.encodeToString(Rates.serializer(), Rates()))
+          			}
+          			val stamp = path.getLastModifiedTime().toMillis()
+          			if (stamp == ratesStamp) return
+          			ratesStamp = stamp
+          			rates = json.decodeFromString(Rates.serializer(), path.readText())
+          			configError = false
+          		} catch (e: Exception) {
+          			configError = true
+          		}
+          	}
+
+          	@Serializable
+          	data class CoflSummary(val median: Double = 0.0, val volume: Double = 0.0)
+
+          	private class Median(val value: Double?, val volume: Double, val time: Long)
+
+          	private val medians = ConcurrentHashMap<String, Median>()
+          	private val pending = ConcurrentHashMap.newKeySet<String>()
+          	private val requestLock = Mutex()
+
+          	/** Cached for 5 minutes. Requests are sent one at a time, at most one per second. */
+          	private fun median(url: String): Median? {
+          		val cached = medians[url]
+          		if ((cached == null || System.currentTimeMillis() - cached.time > 300_000) && pending.add(url)) {
+          			Firmament.coroutineScope.launch {
+          				requestLock.withLock {
+          					val summary = try {
+          						HttpUtil.request(url).forJson<CoflSummary>().await()
+          					} catch (e: Exception) {
+          						null
+          					}
+          					medians[url] = Median(
+          						summary?.median?.takeIf { it > 0 }, summary?.volume ?: 0.0, System.currentTimeMillis()
+          					)
+          					pending.remove(url)
+          					delay(1000)
+          				}
+          			}
+          		}
+          		return cached
+          	}
+
+          	private fun price(id: String): Double? = HypixelStaticData.getPriceOfItem(SkyblockId(id))
+
+          	/** Cost of the base item from its crafting or forge recipe. Null if it cannot be fully priced. */
+          	private fun craftCost(id: SkyblockId, depth: Int, seen: Set<SkyblockId>): Double? {
+          		var best: Double? = null
+          		for (recipe in RepoManager.getRecipesFor(id)) {
+          			val made = when (recipe) {
+          				is NEUCraftingRecipe -> recipe.output.amount.toDouble()
+          				is NEUForgeRecipe -> recipe.outputStack.amount.toDouble()
+          				else -> continue
+          			}
+          			var sum = 0.0
+          			var complete = true
+          			for (ingredient in recipe.allInputs) {
+          				val ingredientId = SkyblockId(ingredient.itemId)
+          				if (ingredientId == SkyblockId.SENTINEL_EMPTY) continue
+          				val amount = ingredient.amount.toDouble()
+          				if (ingredientId == SkyblockId.COINS) {
+          					sum += amount
+          					continue
+          				}
+          				val market = price(ingredientId.neuItem)
+          				val crafted =
+          					if (depth > 0 && ingredientId !in seen) craftCost(ingredientId, depth - 1, seen + ingredientId)
+          					else null
+          				val unit = listOfNotNull(market, crafted).minOrNull()
+          				if (unit == null) {
+          					complete = false
+          					break
+          				}
+          				sum += unit * amount
+          			}
+          			if (complete && made > 0) {
+          				val total = sum / made
+          				if (best == null || total < best) best = total
+          			}
+          		}
+          		return best
+          	}
+
+          	private class Upgrades(var total: Double = 0.0, var count: Int = 0, var missing: Int = 0) {
+          		val parts = linkedMapOf<String, Double>()
+          		fun add(label: String, value: Double?, amount: Int = 1) {
+          			if (amount <= 0) return
+          			count += amount
+          			if (value == null) {
+          				missing += 1
+          			} else {
+          				total += value * amount
+          				parts[label] = (parts[label] ?: 0.0) + value * amount
+          			}
+          		}
+          	}
+
+          	/** Essence stars from the repo's upgrade costs, master stars for dungeon items above 5 stars. */
+          	private fun addStars(result: Upgrades, id: SkyblockId, stars: Int) {
+          		val recipes = RepoManager.essenceRecipeProvider.recipes.filter { it.itemId == id }
+          		for (recipe in recipes.filter { it.starCountAfter <= stars }) {
+          			result.add("Star", price(recipe.essenceType), recipe.essenceCost)
+          			for (extra in recipe.extraItems) {
+          				val amount = extra.amount.toInt()
+          				if (SkyblockId(extra.itemId) == SkyblockId.COINS) result.add("Star", 1.0, amount)
+          				else result.add("Star", price(extra.itemId), amount)
+          			}
+          		}
+          		val essenceMax = recipes.maxOfOrNull { it.starCountAfter } ?: 5
+          		if (essenceMax <= 5) {
+          			val masterStars = listOf("FIRST", "SECOND", "THIRD", "FOURTH", "FIFTH")
+          			masterStars.take((stars - 5).coerceIn(0, 5))
+          				.forEach { result.add("Star", price("${it}_MASTER_STAR")) }
+          		}
+          	}
+
+          	private var slotCosts: Map<String, Map<String, List<String>>> = mapOf()
+          	private var slotCostsTime = 0L
+
+          	/** Per item unlock costs from the repo, re-read every 10 minutes. */
+          	private fun slotCostsFor(id: String): Map<String, List<String>>? {
+          		val now = System.currentTimeMillis()
+          		if (slotCosts.isEmpty() || now - slotCostsTime > 600_000) {
+          			slotCostsTime = now
+          			try {
+          				val file = RepoManager.neuRepo.file("constants/gemstonecosts.json")
+          				if (file != null) {
+          					slotCosts = with(ReforgeStore) {
+          						file.kJson(serializer<Map<String, Map<String, List<String>>>>())
+          					}
+          				}
+          			} catch (e: Exception) {
+          				Firmament.logger.warn("Could not read gemstone slot costs", e)
+          			}
+          		}
+          		return slotCosts[id]
+          	}
+
+          	/**
+          	 * Cost of the unlocked gemstone slots. Most items need coins and gems,
+          	 * Divan armor needs Gemstone Chambers; the repo data lists which is which.
+          	 */
+          	private fun addSlots(result: Upgrades, stack: ItemStack) {
+          		val data = stack.accessor().extraAttributes
+          		val id = data.getString("id").getOrNull() ?: return
+          		val gems = data.getCompound("gems").getOrNull() ?: return
+          		val costs = slotCostsFor(id) ?: return
+          		val opened = mutableSetOf<String>()
+          		val unlocked = gems.getList("unlocked_slots").getOrNull()
+          		if (unlocked != null) {
+          			for (i in 0 until unlocked.size) {
+          				unlocked.getString(i).getOrNull()?.let { opened.add(it) }
+          			}
+          		}
+          		// A slot with a gem in it must have been opened.
+          		opened.addAll(gems.keySet().filter { it in costs })
+          		for (slot in opened) {
+          			for (cost in costs[slot] ?: continue) {
+          				val item = cost.substringBeforeLast(":")
+          				val amount = cost.substringAfterLast(":").toIntOrNull() ?: continue
+          				val label = if (item == "GEMSTONE_CHAMBER") "Chamber" else "Slot"
+          				if (SkyblockId(item) == SkyblockId.COINS) {
+          					result.add(label, 1.0, amount)
+          				} else {
+          					val unit = price(item) ?: craftCost(SkyblockId(item), 2, setOf(SkyblockId(item)))
+          					result.add(label, unit, amount)
+          				}
+          			}
+          		}
+          	}
+
+          	/** Gems in slots, for example PERFECT_JASPER_GEM. */
+          	private fun addGems(result: Upgrades, stack: ItemStack) {
+          		val gems = stack.accessor().extraAttributes.getCompound("gems").getOrNull() ?: return
+          		for (slot in gems.keySet()) {
+          			if (slot == "unlocked_slots" || slot.endsWith("_gem")) continue
+          			val quality = gems.getString(slot).getOrNull()
+          				?: gems.getCompound(slot).getOrNull()?.getString("quality")?.getOrNull()
+          				?: continue
+          			// Universal slots store the gem type separately, other slots are named after it.
+          			val type = gems.getString("${slot}_gem").getOrNull() ?: slot.substringBeforeLast("_")
+          			result.add("Gem", price("${quality}_${type}_GEM"))
+          		}
+          	}
+
+          	/** Reforge stone plus the coin cost of applying it. Blacksmith reforges have no stone. */
+          	private fun addReforge(result: Upgrades, stack: ItemStack) {
+          		val accessor = stack.accessor()
+          		val reforge = accessor.getReforgeId()?.let { ReforgeStore.modifierLut[it] } ?: return
+          		val stone = reforge.reforgeStone ?: return
+          		result.add("Reforge", price(stone.neuItem))
+          		val applyCost = reforge.reforgeCosts?.get(Rarity.fromItem(accessor))
+          		if (applyCost != null) result.add("Reforge", applyCost)
+          	}
+
+          	private fun upgrades(stack: ItemStack, id: SkyblockId): Upgrades {
+          		val data = stack.accessor().extraAttributes
+          		val result = Upgrades()
+          		val isBook = data.getString("id").getOrNull() == "ENCHANTED_BOOK"
+          		val enchants = data.getCompound("enchantments").getOrNull()
+          		if (enchants != null && !isBook) {
+          			for (name in enchants.keySet()) {
+          				val level = enchants.getInt(name).getOrNull() ?: continue
+          				result.add("Ench", price("${name.uppercase()};$level"))
+          			}
+          		}
+          		result.add("Recomb", price("RECOMBOBULATOR_3000"), data.getInt("rarity_upgrades").getOrNull() ?: 0)
+          		val books = data.getInt("hot_potato_count").getOrNull() ?: 0
+          		result.add("Books", price("HOT_POTATO_BOOK"), minOf(books, 10))
+          		result.add("Books", price("FUMING_POTATO_BOOK"), books - 10)
+          		result.add("AoW", price("THE_ART_OF_WAR"), data.getInt("art_of_war_count").getOrNull() ?: 0)
+          		addStars(result, id, data.getInt("upgrade_level").getOrNull() ?: 0)
+          		addSlots(result, stack)
+          		addGems(result, stack)
+          		addReforge(result, stack)
+          		val scrolls = data.getList("ability_scroll").getOrNull()
+          		if (scrolls != null) {
+          			for (i in 0 until scrolls.size) {
+          				scrolls.getString(i).getOrNull()?.let { result.add("Scroll", price(it)) }
+          			}
+          		}
+          		return result
+          	}
+
+          	private fun category(stack: ItemStack, id: String, value: Double): String {
+          		val accessor = stack.accessor()
+          		val data = accessor.extraAttributes
+          		val type = accessor.get(net.minecraft.core.component.DataComponents.LORE)
+          			?.lines?.lastOrNull()?.unformattedString ?: ""
+          		return when {
+          			id.startsWith("PET_SKIN_") || type.contains("COSMETIC") || type.contains("SKIN") -> "skin"
+          			id.startsWith("RUNE") || id.contains("_RUNE;") -> "rune"
+          			id.startsWith("DYE_") -> "dye"
+          			id.contains("DIVAN") && !id.contains("DRILL") -> "divan"
+          			id.contains("DRILL") -> "drill"
+          			listOf("_HOE", "DICER", "CACTUS_KNIFE", "FUNGI_CUTTER", "COCO_CHOPPER").any { id.contains(it) } -> "farming_tool"
+          			listOf("FERMENTO", "HELIANTHUS", "SQUASH").any { id.startsWith(it) } -> "farming_armor"
+          			type.contains("FISHING ROD") || type.contains("FISHING WEAPON") -> "fishing_rod"
+          			listOf("MAGMA_LORD", "THUNDER_", "SHARK_SCALE").any { id.startsWith(it) } -> "fishing_armor"
+          			listOf("REVENANT", "REAPER", "TARANTULA", "PRIMORDIAL", "FINAL_DESTINATION", "VOIDEDGE").any { id.startsWith(it) } -> "slayer"
+          			data.contains("dye_item") && type.contains("DUNGEON") && value >= 200_000_000 -> "dyed_dungeon_armor"
+          			type.contains("ACCESSORY") -> if (value >= 100_000_000) "talisman_expensive" else "talisman_cheap"
+          			value < rates.cheapLimit -> "cheap"
+          			else -> "normal"
+          		}
+          	}
+
+          	private fun isDungeonItem(stack: ItemStack): Boolean =
+          		stack.accessor().get(net.minecraft.core.component.DataComponents.LORE)
+          			?.lines?.lastOrNull()?.unformattedString?.contains("DUNGEON") == true
+
+          	private fun short(value: Double?) = if (value == null) "-" else FirmFormatters.shortFormat(value)
+
+          	private class Entry(
+          		val lines: List<String>,
+          		val low: Double?,
+          		val high: Double?,
+          		val infernoMinions: Int = 0,
+          	)
+
+          	private val minionId = "([A-Z_]+)_GENERATOR_(\\d+)".toRegex()
+          	private val slayerMinions = setOf("REVENANT", "TARANTULA", "SVEN", "VOIDLING", "VAMPIRE")
+
+          	/** Minions that get no suggested offer, with the reason. */
+          	private fun minionNote(type: String, tier: Int): String = when {
+          		type == "INFERNO" -> "Inferno below T5: not recommended"
+          		type in slayerMinions -> "Slayer minion: check Discord sales"
+          		type == "SLIME" || type == "FISHING" -> "OK to buy, no set rate: check Discord"
+          		else -> "Skip unless needed for your collection"
+          	}
+
+          	/** Best effort: looks at item data and lore. The data keys are not confirmed. */
+          	private fun minionUpgrade(stack: ItemStack, key: String, label: String): String {
+          		val accessor = stack.accessor()
+          		val found = accessor.extraAttributes.contains(key) ||
+          			accessor.get(net.minecraft.core.component.DataComponents.LORE)
+          				?.lines?.any { it.unformattedString.contains(label) } == true
+          		return "$label: ${if (found) "yes" else "not seen, check"}"
+          	}
+
+          	private val petLevel = "\\[Lvl (\\d+)]".toRegex()
+
+          	private fun analyse(stack: ItemStack): Entry? {
+          		val accessor = stack.accessor()
+          		val sbId = accessor.skyBlockId ?: return null
+          		val data = accessor.extraAttributes
+          		val rawId = data.getString("id").getOrNull() ?: return null
+          		val name = accessor.displayNameAccordingToNbt.unformattedString
+          		val pet = accessor.petData
+          		val level = petLevel.find(name)?.groupValues?.get(1)?.toIntOrNull()
+          		val isLevelledPet = pet != null && level != null && level > 1
+          		val maxLevel = if (pet?.type == "GOLDEN_DRAGON" || pet?.type == "JADE_DRAGON") 200 else 100
+
+          		var url = "https://sky.coflnet.com/api/item/price/"
+          		url += if (pet != null) "PET_${pet.type}" else rawId
+          		if (pet != null) {
+          			url += "?Rarity=${Rarity.fromItem(accessor)?.name ?: pet.tier.name}"
+          			if (level == maxLevel) url += "&PetLevel=$level"
+          		}
+          		// A median for a different pet level would be misleading, so only level 1 and max level get one.
+          		val medianResult = if (pet == null || level == 1 || level == maxLevel) median(url) else null
+          		val med = medianResult?.value
+
+          		val lbin = price(sbId.neuItem)
+          		val extra = if (pet == null) upgrades(stack, sbId) else Upgrades()
+          		val heldItem = pet?.heldItem
+          		val heldPrice = heldItem?.let { price(it) }
+          		val base = if (pet == null) craftCost(sbId, 2, setOf(sbId)) ?: lbin else null
+          		val rcc = base?.plus(extra.total)
+
+          		// Guide: use the lowest of LBIN, average/median and raw craft cost.
+          		// The LBIN of a pet is for a low level one, so it is ignored for levelled pets.
+          		// Farming tools are judged by raw craft cost only.
+          		// The LBIN of a Necron's Blade is for one without scrolls, so it is ignored for Wither Impact too.
+          		val witherImpact = hasWitherImpact(rawId, stack)
+          		var value = listOfNotNull(if (isLevelledPet || witherImpact) null else lbin, med, rcc).minOrNull()
+          		var category = value?.let { category(stack, rawId, it) }
+          		if (category == "farming_tool") value = rcc
+          		if (pet != null && category != "skin") category = value?.let { if (it < rates.cheapLimit) "cheap" else "normal" }
+
+          		// The pet's own price is for the pet alone, so its held item is added on top.
+          		if (heldPrice != null) value = value?.plus(heldPrice)
+
+          		val minion = minionId.matchEntire(rawId)
+          		val minionType = minion?.groupValues?.get(1)
+          		val minionTier = minion?.groupValues?.get(2)?.toIntOrNull() ?: 0
+          		val isInferno = minionType == "INFERNO" && minionTier >= 5
+          		if (isInferno) {
+          			// Minions are judged by market price, not craft cost.
+          			value = listOfNotNull(lbin, med).minOrNull()
+          			category = "inferno_minion"
+          		}
+          		val volume = medianResult?.volume ?: 0.0
+          		if ((category == "cheap" || category == "normal") && volume >= rates.popularVolume) category = "popular"
+          		val rateKey = if (witherImpact) "WITHER_IMPACT" else pet?.type ?: rawId
+          		// Built in rates still apply if an older rates file does not list the item.
+          		val override = rates.items[rateKey] ?: defaultItems[rateKey]
+          		val range = override ?: category?.let { rates.categories[it] ?: defaultCategories[it] }
+          		val waiting = medianResult == null && (pet == null || level == 1 || level == maxLevel)
+
+          		val lines = mutableListOf(if (stack.count > 1) "$name x${stack.count}" else name)
+          		lines.add(" LBIN ${short(lbin)} | Med ${if (waiting) "..." else short(med)} | RCC ${short(rcc)}")
+          		if (minionType != null && !isInferno && override == null) {
+          			lines.add(" " + minionNote(minionType, minionTier))
+          			return Entry(lines, null, null)
+          		}
+          		if (value == null || range == null || waiting) {
+          			lines.add(if (waiting) " Loading..." else " No price data, check manually")
+          			return Entry(lines, null, null)
+          		}
+          		// 1b and up: skins and rare (low volume) items go by profit per trade. Dungeon items and
+          		// talismans keep percentages, as do items with their own rate.
+          		val isRare = rawId in rates.rareItems || category == "skin" || category == "dye" ||
+          			(category == "normal" && !isDungeonItem(stack))
+          		if (override == null && value >= rates.profitLimit && isRare) {
+          			lines.add(" Skin/rare: judge by profit, not %")
+          			val profit = rates.profitPerTrade
+          			if (profit <= 0) {
+          				lines.add(" Value ${short(value)} - your profit = offer")
+          				return Entry(lines, null, null)
+          			}
+          			val offer = (value - profit) * stack.count
+          			lines.add(" Offer ${short(offer)} (profit ${short(profit)})")
+          			return Entry(lines, offer, offer)
+          		}
+          		val low = value * (1 - range.max / 100) * stack.count
+          		val high = value * (1 - range.min / 100) * stack.count
+          		val label = if (override != null) "item rate" else category
+          		val percent = if (range.min == range.max) "${range.min.toInt()}" else "${range.min.toInt()}~${range.max.toInt()}"
+          		val offer = if (low == high) short(low) else "${short(low)} - ${short(high)}"
+          		lines.add(" Offer $offer (-$percent%, $label)")
+          		if (medianResult != null) lines.add(" Volume ${short(volume)}")
+          		for (chunk in extra.parts.entries.chunked(4)) {
+          			lines.add(" " + chunk.joinToString(", ") { "${it.key} ${short(it.value)}" })
+          		}
+          		if (extra.missing > 0) lines.add(" ! ${extra.missing} upgrade cost(s) unpriced")
+          		if (heldItem != null) lines.add(" Pet item ${short(heldPrice)} ($heldItem)")
+          		if (isLevelledPet && level != maxLevel) lines.add(" ! Lvl $level pet: check price manually")
+          		if (isInferno) {
+          			lines.add(" " + minionUpgrade(stack, "free_will", "Free Will"))
+          			lines.add(" " + minionUpgrade(stack, "mithril_infusion", "Mithril Infus"))
+          		}
+          		return Entry(lines, low, high, if (isInferno) stack.count else 0)
+          	}
+
+          	@Subscribe
+          	fun onRender(event: ScreenRenderPostEvent) {
+          		val screen = event.screen as? AbstractContainerScreen<*> ?: return
+          		if (!SlotLocking.isTradeScreen(screen)) return
+          		loadRates()
+          		if (!rates.enabled) return
+          		val container = (screen.menu as? ChestMenu)?.container ?: return
+          		val rows = container.containerSize / 9
+          		val entries = (0 until (rows - 1) * 9)
+          			.filter { it % 9 >= 5 }
+          			.map { container.getItem(it) }
+          			.filter { !it.isEmpty }
+          			.mapNotNull { analyse(it) }
+          		if (entries.isEmpty()) return
+
+          		val lines = mutableListOf("HuTao Lowball")
+          		if (configError) lines.add("! rates file has a typo, using last good values")
+          		entries.forEach { lines.addAll(it.lines) }
+          		if (entries.sumOf { it.infernoMinions } == 1) lines.add("! Inferno minions: buy in bulk only")
+          		val priced = entries.filter { it.low != null }
+          		lines.add("Total ${short(priced.sumOf { it.low!! })} - ${short(priced.sumOf { it.high!! })}")
+          		if (priced.size < entries.size) lines.add("! ${entries.size - priced.size} item(s) not in total")
+          		lines.add("Urgent seller: take the low offer or cut more")
+          		lines.add("Median: SkyCofl (sky.coflnet.com)")
+
+          		val lineHeight = MC.font.lineHeight + 1
+          		val width = lines.maxOf { MC.font.width(Component.literal(it)) } + 8
+          		val height = lines.size * lineHeight + 8
+          		// Shrink so the panel stays left of the trade window and on screen.
+          		val room = (screen.width - 176) / 2 - 6
+          		val scale = minOf(1f, room.toFloat() / width, (screen.height - 8).toFloat() / height).coerceAtLeast(0.5f)
+          		val context = event.drawContext
+          		context.pose().pushMatrix()
+          		context.pose().translate(3f, 4f)
+          		context.pose().scale(scale, scale)
+          		context.fill(0, 0, width, height, 0xD0101010.toInt())
+          		lines.forEachIndexed { index, line ->
+          			context.text(MC.font, Component.literal(line), 4, 4 + index * lineHeight, -1, true)
+          		}
+          		context.pose().popMatrix()
+          	}
+          }
+          KOTLIN
       - name: build
         working-directory: src
         run: |
