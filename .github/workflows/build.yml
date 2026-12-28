@@ -34,7 +34,7 @@ jobs:
 
           # /hutao works like /firm
           sub("src/main/kotlin/commands/rome.kt", 'dispatcher.register(literal("firm") {',
-              'dispatcher.register(literal("hutao") {\n\t\tredirect(firmament)\n\t})\n\tdispatcher.register(literal("firm") {')
+              'dispatcher.register(literal("hutao") {\n\t\tredirect(firmament)\n\t\tthenExecute { AllConfigsGui.showAllGuis() }\n\t})\n\tdispatcher.register(literal("firm") {')
 
           # Rename visible text only; translation keys stay the same
           line = re.compile(r'^(\s*"[^"]*"\s*:)(.*)$', re.M)
@@ -47,7 +47,7 @@ jobs:
           pathlib.Path("HUTAOCLIENT.md").write_text(
               "# HuTaoClient\n\nModified from Firmament (https://github.com/FirmamentMC/Firmament), "
               "commit c1755d21, on 2026-12-24.\nChanges: project/mod display name, visible translation text, "
-              "/hutao command alias.\nLicense: GPL-3.0-or-later (see LICENSE and LICENSES/).\n", encoding="utf-8")
+              "/hutao command alias, lowball helper, terracotta miner.\nLicense: GPL-3.0-or-later (see LICENSE and LICENSES/).\n", encoding="utf-8")
           PY
       - name: add lowball helper
         working-directory: src
@@ -128,6 +128,7 @@ jobs:
           		"NECRON_HANDLE" to Range(7.0, 7.0),
           		"DARK_CLAYMORE" to Range(8.0, 8.0),
           		"TERMINATOR" to Range(7.0, 7.0),
+          		"DIVAN_DRILL" to Range(7.0, 8.0),
           	)
 
           	private val necronBlades = setOf("NECRON_BLADE", "HYPERION", "VALKYRIE", "ASTRAEA", "SCYLLA")
@@ -604,6 +605,211 @@ jobs:
           	}
           }
           KOTLIN
+      - name: add terracotta miner
+        working-directory: src
+        run: |
+          cat > src/main/kotlin/features/world/TerracottaMiner.kt <<'KOTLIN'
+          package moe.nea.firmament.features.world
+
+          import net.minecraft.commands.arguments.EntityAnchorArgument
+          import net.minecraft.core.BlockPos
+          import net.minecraft.core.registries.BuiltInRegistries
+          import net.minecraft.network.chat.Component
+          import net.minecraft.world.phys.BlockHitResult
+          import net.minecraft.world.phys.HitResult
+          import net.minecraft.world.phys.Vec3
+          import moe.nea.firmament.annotations.Subscribe
+          import moe.nea.firmament.commands.thenExecute
+          import moe.nea.firmament.commands.thenLiteral
+          import moe.nea.firmament.events.CommandEvent
+          import moe.nea.firmament.events.TickEvent
+          import moe.nea.firmament.util.MC
+          import moe.nea.firmament.util.data.Config
+          import moe.nea.firmament.util.data.ManagedConfig
+
+          /**
+           * HuTaoClient: settings are in the /hutao GUI under Mining. /hutao terracotta on|off also works.
+           * Mines terracotta within reach. Does not walk. Off by default.
+           */
+          object TerracottaMiner {
+          	@Config
+          	object TConfig : ManagedConfig("terracotta-miner", Category.MINING) {
+          		var enabled by toggle("enabled") { false }
+          		val slot by integer("slot", 1, 9) { 1 }
+          		val glazed by toggle("glazed") { false }
+          	}
+          
+          	private var lastWorld: Any? = null
+          	private var target: BlockPos? = null
+          	private var ticks = 0
+          	private var pressing = false
+          	private val skipped = mutableSetOf<BlockPos>()
+          
+          	private fun setEnabled(value: Boolean) {
+          		TConfig.enabled = value
+          		TConfig.markDirty()
+          	}
+          
+          	@Subscribe
+          	fun onCommand(event: CommandEvent.SubCommand) {
+          		event.subcommand("terracotta") {
+          			thenLiteral("on") {
+          				thenExecute {
+          					setEnabled(true)
+          					MC.sendChat(Component.literal("Terracotta miner on (slot ${TConfig.slot})"))
+          				}
+          			}
+          			thenLiteral("off") {
+          				thenExecute {
+          					setEnabled(false)
+          					MC.sendChat(Component.literal("Terracotta miner off"))
+          				}
+          			}
+          		}
+          	}
+          
+          	private fun release() {
+          		if (pressing) MC.instance.options.keyAttack.isDown = false
+          		pressing = false
+          	}
+
+          	private fun stop() {
+          		release()
+          		target = null
+          		skipped.clear()
+          	}
+
+          	private fun isTerracotta(pos: BlockPos): Boolean {
+          		val world = MC.world ?: return false
+          		val path = BuiltInRegistries.BLOCK.getKey(world.getBlockState(pos).block).path
+          		return path.endsWith("terracotta") && (TConfig.glazed || "glazed" !in path)
+          	}
+
+          	private fun findTarget(eye: Vec3, feet: BlockPos, reach: Double): BlockPos? {
+          		val r = reach.toInt() + 1
+          		return BlockPos.betweenClosed(feet.offset(-r, 0, -r), feet.offset(r, r + 2, r))
+          			.asSequence()
+          			.map { it.immutable() }
+          			.filter { it !in skipped && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
+          			.filter { isTerracotta(it) }
+          			.minByOrNull { eye.distanceToSqr(Vec3.atCenterOf(it)) }
+          	}
+
+          	@Subscribe
+          	fun onTick(event: TickEvent) {
+          		// Always turn off after joining or changing worlds, also after a game restart.
+          		if (MC.world !== lastWorld) {
+          			lastWorld = MC.world
+          			if (TConfig.enabled) setEnabled(false)
+          		}
+          		if (!TConfig.enabled) return stop()
+          		val selected = TConfig.slot - 1
+          		val player = MC.player ?: return stop()
+          		// Pause while any menu or chat is open.
+          		if (!MC.instance.mouseHandler.isMouseGrabbed) return release()
+
+          		val reach = player.blockInteractionRange()
+          		val eye = player.eyePosition
+          		if (event.tickCount % 100 == 0) skipped.clear()
+
+          		val current = target?.takeIf { isTerracotta(it) && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
+          		if (current == null) {
+          			release()
+          			target = findTarget(eye, player.blockPosition(), reach)
+          			ticks = 0
+          			val next = target ?: return
+          			player.inventory.selectedSlot = selected
+          			player.lookAt(EntityAnchorArgument.Anchor.EYES, Vec3.atCenterOf(next))
+          			return // the crosshair updates before the next tick
+          		}
+
+          		player.inventory.selectedSlot = selected
+          		player.lookAt(EntityAnchorArgument.Anchor.EYES, Vec3.atCenterOf(current))
+          		val hit = MC.instance.hitResult as? BlockHitResult
+          		val aimed = hit != null && hit.type == HitResult.Type.BLOCK && hit.blockPos == current
+          		ticks++
+          		// Give up on blocks that are hidden or take longer than 10 seconds.
+          		if ((!aimed && ticks > 3) || ticks > 200) {
+          			release()
+          			skipped.add(current)
+          			target = null
+          			return
+          		}
+          		if (aimed) {
+          			MC.instance.options.keyAttack.isDown = true
+          			pressing = true
+          		} else {
+          			release()
+          		}
+          	}
+          }
+          KOTLIN
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("translations/en_us.json")
+          entries = {
+              "": "Terracotta Miner",
+              ".enabled": "Enable Terracotta Miner",
+              ".enabled.description": "Aims at and mines terracotta within reach. Turns off when you change worlds.",
+              ".slot": "Hotbar Slot",
+              ".slot.description": "Slot (1-9) to hold while mining.",
+              ".glazed": "Include Glazed Terracotta",
+              ".glazed.description": "Also mine glazed terracotta.",
+          }
+          lines = "".join(f'\n\t"firmament.config.terracotta-miner{k}": "{v}",' for k, v in entries.items())
+          p.write_text(p.read_text(encoding="utf-8").replace("{", "{" + lines, 1), encoding="utf-8")
+          PY
+      - name: lowball settings in GUI
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+
+          path = pathlib.Path("src/main/kotlin/features/inventory/LowballHelper.kt")
+          s = path.read_text(encoding="utf-8")
+
+          def sub(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+
+          new = '\t/** Settings shown in the /hutao GUI under Items. */\n\t@Config\n\tobject TConfig : ManagedConfig("lowball", Category.ITEMS) {\n\t\tvar enabled by toggle("enabled") { true }\n\t\tval items = defaultItems.map { (id, range) -> id to string("item-${id.lowercase()}") { show(range) } }.toMap()\n\t\tval categories = defaultCategories.map { (id, range) -> id to string("category-$id") { show(range) } }.toMap()\n\t\tval extraItems = string("extra-items") { "" }\n\t\tval rareItems = string("rare-items") { "" }\n\t\tval cheapLimit = string("cheap-limit") { "500m" }\n\t\tval popularVolume = string("popular-volume") { "10" }\n\t\tval profitLimit = string("profit-limit") { "1b" }\n\t\tval profitPerTrade = string("profit-per-trade") { "0" }\n\t\tval reset by button("reset") {\n\t\t\tsortedOptions.forEach { resetOption(it) }\n\t\t\tmarkDirty()\n\t\t}\n\t}\n\n\tprivate fun <T : Any> resetOption(option: ManagedOption<T>) {\n\t\toption.value = option.default()\n\t}\n\n\tprivate fun show(number: Double): String {\n\t\tfun trim(value: Double) = value.toBigDecimal().stripTrailingZeros().toPlainString()\n\t\treturn when {\n\t\t\tnumber >= 1e9 -> trim(number / 1e9) + "b"\n\t\t\tnumber >= 1e6 -> trim(number / 1e6) + "m"\n\t\t\tnumber >= 1e3 -> trim(number / 1e3) + "k"\n\t\t\telse -> trim(number)\n\t\t}\n\t}\n\n\tprivate fun show(range: Range) =\n\t\tif (range.min == range.max) show(range.min) else "${show(range.min)}-${show(range.max)}"\n\n\t/** Accepts 500000000, 500m, 1.5b or 250k. */\n\tprivate fun number(text: String): Double? {\n\t\tval clean = text.trim().lowercase().replace(",", "")\n\t\tval factor = when (clean.lastOrNull()) {\n\t\t\t\'k\' -> 1e3\n\t\t\t\'m\' -> 1e6\n\t\t\t\'b\' -> 1e9\n\t\t\telse -> 1.0\n\t\t}\n\t\tval digits = if (factor == 1.0) clean else clean.dropLast(1)\n\t\treturn digits.toDoubleOrNull()?.times(factor)?.takeIf { it.isFinite() && it >= 0 }\n\t}\n\n\t/** Accepts "10" or "10-15". */\n\tprivate fun range(text: String): Range? {\n\t\tval parts = text.replace("%", "").replace("~", "-").split("-").map { number(it) ?: return null }\n\t\tif (parts.size > 2 || parts.any { it > 100 }) return null\n\t\treturn Range(parts.min(), parts.max())\n\t}\n\n\tprivate fun ids(text: String) = text.split(",").map { it.trim() }.filter { it.isNotEmpty() }\n\n\t/** Moves values from the old rates file into the GUI settings, once. */\n\tprivate fun importOldFile() {\n\t\tval path = MC.instance.gameDirectory.toPath().resolve("config").resolve("hutaoclient-rates.json")\n\t\tif (!path.exists()) return\n\t\ttry {\n\t\t\tval old = json.decodeFromString(Rates.serializer(), path.readText())\n\t\t\tTConfig.enabled = old.enabled\n\t\t\tTConfig.items.forEach { (id, option) -> old.items[id]?.let { option.value = show(it) } }\n\t\t\tTConfig.categories.forEach { (id, option) -> old.categories[id]?.let { option.value = show(it) } }\n\t\t\tTConfig.extraItems.value = old.items.filterKeys { it !in defaultItems }\n\t\t\t\t.entries.joinToString(", ") { "${it.key}=${show(it.value)}" }\n\t\t\tTConfig.rareItems.value = old.rareItems.joinToString(", ")\n\t\t\tTConfig.cheapLimit.value = show(old.cheapLimit)\n\t\t\tTConfig.popularVolume.value = show(old.popularVolume)\n\t\t\tTConfig.profitLimit.value = show(old.profitLimit)\n\t\t\tTConfig.profitPerTrade.value = show(old.profitPerTrade)\n\t\t\tTConfig.markDirty()\n\t\t\tpath.moveTo(path.resolveSibling("hutaoclient-rates.json.old"), overwrite = true)\n\t\t} catch (e: Exception) {\n\t\t\tconfigError = true\n\t\t}\n\t}\n\n\tprivate fun loadRates() {\n\t\tval now = System.currentTimeMillis()\n\t\tif (now - lastCheck < 500) return\n\t\tlastCheck = now\n\t\tif (!imported) {\n\t\t\timported = true\n\t\t\timportOldFile()\n\t\t}\n\t\tvar bad = false\n\t\tfun <T> check(value: T?, fallback: T): T = value ?: fallback.also { bad = true }\n\n\t\tval items = TConfig.items.mapValues { (id, option) ->\n\t\t\tcheck(range(option.value), defaultItems.getValue(id))\n\t\t}.toMutableMap()\n\t\tfor (entry in ids(TConfig.extraItems.value)) {\n\t\t\tval id = entry.substringBefore("=").trim().uppercase()\n\t\t\tval value = range(entry.substringAfter("=", ""))\n\t\t\tif (value == null) bad = true else items[id] = value\n\t\t}\n\t\tval categories = TConfig.categories.mapValues { (id, option) ->\n\t\t\tcheck(range(option.value), defaultCategories.getValue(id))\n\t\t}\n\t\trates = Rates(\n\t\t\tenabled = TConfig.enabled,\n\t\t\titems = items,\n\t\t\tcategories = categories,\n\t\t\tcheapLimit = check(number(TConfig.cheapLimit.value), 500_000_000.0),\n\t\t\tpopularVolume = check(number(TConfig.popularVolume.value), 10.0),\n\t\t\tprofitLimit = check(number(TConfig.profitLimit.value), 1_000_000_000.0),\n\t\t\tprofitPerTrade = check(number(TConfig.profitPerTrade.value), 0.0),\n\t\t\trareItems = ids(TConfig.rareItems.value).map { it.uppercase() },\n\t\t)\n\t\tconfigError = bad\n\t}\n'
+          start = s.index("\t/** config/hutaoclient-rates.json")
+          end = s.index("\t@Serializable\n\tdata class CoflSummary")
+          s = s[:start] + new + "\n" + s[end:]
+          sub("private var ratesStamp = -1L", "private var imported = false")
+          sub("! rates file has a typo, using last good values", "! a lowball setting is invalid, check the GUI")
+          for gone in ["createDirectories", "getLastModifiedTime", "writeText"]:
+              sub("import kotlin.io.path." + gone + "\n", "")
+          sub("import kotlin.io.path.exists\n", "import kotlin.io.path.exists\nimport kotlin.io.path.moveTo\n")
+          sub("import moe.nea.firmament.Firmament\n", "import moe.nea.firmament.Firmament\nimport moe.nea.firmament.gui.config.ManagedOption\nimport moe.nea.firmament.util.data.Config\nimport moe.nea.firmament.util.data.ManagedConfig\n")
+          path.write_text(s, encoding="utf-8")
+
+          entries = {
+              "": "HuTao Lowball",
+              ".enabled": "Enable Lowball Helper",
+              ".extra-items": "Extra Item Rates",
+              ".extra-items.description": "SkyBlock id and discount %, for example HYPERION=7-8, SHADOW_FURY=10",
+              ".rare-items": "Rare Items",
+              ".rare-items.description": "SkyBlock ids separated by commas.",
+              ".cheap-limit": "Cheap Item Limit",
+              ".cheap-limit.description": "Items below this value count as cheap. Example: 500m",
+              ".popular-volume": "Popular Sales Volume",
+              ".profit-limit": "Judge By Profit From",
+              ".profit-limit.description": "Skins and rare items from this value. Example: 1b",
+              ".profit-per-trade": "Wanted Profit Per Trade",
+              ".profit-per-trade.description": "Example: 50m. 0 shows no offer.",
+              ".reset": "Reset To Defaults",
+          }
+          for prefix, ids in [("item", re.findall(r'"([A-Z_]+)" to Range', s)), ("category", re.findall(r'"([a-z_]+)" to Range', s))]:
+              for i in ids:
+                  name = i.replace("_", " ").title()
+                  entries[f".{prefix}-{i.lower() if prefix == 'item' else i}"] = name + " Discount %"
+                  entries[f".{prefix}-{i.lower() if prefix == 'item' else i}.description"] = "Discount below value, for example 10 or 10-15"
+          p = pathlib.Path("translations/en_us.json")
+          lines = "".join(f"\n\t{json.dumps('firmament.config.lowball' + k)}: {json.dumps(v)}," for k, v in entries.items())
+          p.write_text(p.read_text(encoding="utf-8").replace("{", "{" + lines, 1), encoding="utf-8")
+          PY
       - name: build
         working-directory: src
         run: |
