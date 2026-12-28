@@ -1,0 +1,62 @@
+name: build HuTaoClient
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@v4
+      - name: get source
+        run: |
+          git clone --filter=blob:none https://github.com/FirmamentMC/Firmament.git src
+          git -C src checkout c1755d21b09c66c87dbebeef46957a8b5871db15
+      - name: rename to HuTaoClient
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert old in s, f"not found in {path}: {old}"
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+          sub("settings.gradle.kts", 'rootProject.name = "Firmament"', 'rootProject.name = "HuTaoClient"')
+
+          meta = "src/main/resources/fabric.mod.json"
+          sub(meta, '"name": "Firmament",', '"name": "HuTaoClient",')
+          sub(meta, '"description": "Firmament powered by NEU",',
+              '"description": "HuTaoClient, a modified version of Firmament (by Linnea Gräf), powered by NEU data",')
+
+          # /hutao works like /firm
+          sub("src/main/kotlin/commands/rome.kt", 'dispatcher.register(literal("firm") {',
+              'dispatcher.register(literal("hutao") {\n\t\tredirect(firmament)\n\t})\n\tdispatcher.register(literal("firm") {')
+
+          # Rename visible text only; translation keys stay the same
+          line = re.compile(r'^(\s*"[^"]*"\s*:)(.*)$', re.M)
+          for f in pathlib.Path("translations").rglob("*.json"):
+              s = f.read_text(encoding="utf-8")
+              n = line.sub(lambda m: m[1] + m[2].replace("Firmaments", "HuTaoClient's").replace("Firmament", "HuTaoClient"), s)
+              if n != s:
+                  f.write_text(n, encoding="utf-8")
+          
+          pathlib.Path("HUTAOCLIENT.md").write_text(
+              "# HuTaoClient\n\nModified from Firmament (https://github.com/FirmamentMC/Firmament), "
+              "commit c1755d21, on 2026-12-24.\nChanges: project/mod display name, visible translation text, "
+              "/hutao command alias.\nLicense: GPL-3.0-or-later (see LICENSE and LICENSES/).\n", encoding="utf-8")
+          PY
+      - name: build
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew unpackAllJars
+          ./gradlew assemble
+          rm -f build/libs/*sources*.jar build/libs/*-api.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HuTaoClient-jar
+          path: src/build/libs/*.jar
