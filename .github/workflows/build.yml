@@ -640,7 +640,7 @@ jobs:
            * For servers that allow macros. It refuses to run on Hypixel. Off by default.
            */
           object TerracottaMiner {
-          	private const val DEFAULT_ROUTE = "-7,151,243; 18,149,269; 21,144,276,m,w; 25,150,293; 8,146,324,m,w; 10,147,335,m; 6,147,349,m; -8,145,366,m,w; -28,130,368,m; -1,130,338; 21,122,352,m,w; 25,122,361,m; 32,122,356,m; 47,119,375,m,w; 39,120,373,m; 61,119,358,m; 60,133,356; 57,134,343; 74,148,342; 85,150,347,m,w; 103,150,333,m; 95,150,324,m; 69,151,323,m; 72,152,321,m; 79,147,311,w; 75,147,310,m; 98,154,297; 103,154,285,m,w"
+          	private const val DEFAULT_ROUTE = "-7,152,244; 17,149,269; 21,144,275,m,w; 26,152,287; 27,151,302; 23,152,308; 8,146,324,m,w; 11,148,334,m; 4,153,337,m; 6,147,350,m; -8,145,366,m,w; -28,150,365; -19,132,364; -27,130,367,m,w; -1,130,338; 21,122,354,m,w; 25,122,361,m; 32,124,355; 32,122,357,m; 46,124,372; 46,119,375,m,w; 40,125,378; 40,120,373,m; 60,125,363; 60,119,359,m; 60,133,356; 48,140,350; 51,139,344; 57,134,343; 74,148,342; 85,152,349; 84,150,348,m,w; 95,156,336; 102,150,334,m; 93,155,330; 93,150,325,m; 70,151,324,m"
 
           	@Config
           	object TConfig : ManagedConfig("terracotta-miner", Category.MINING) {
@@ -651,7 +651,11 @@ jobs:
           		val warpSlot by integer("warp-slot", 1, 9) { 2 }
           		val wispSlot by integer("wisp-slot", 0, 9) { 0 }
           		val repeat by toggle("repeat") { true }
-          		val route by string("route") { DEFAULT_ROUTE }
+          		val route by string("route-v2") { DEFAULT_ROUTE }
+          		val arriveDelay by string("arrive-delay") { "0" }
+          		val warpDelay by string("warp-delay") { "250" }
+          		val leaveDelay by string("leave-delay") { "500" }
+          		val commandDelay by string("command-delay") { "1000" }
           	}
 
           	private enum class Phase { IDLE, WARP, TRAVEL, WISP, MINE, ISLAND }
@@ -670,6 +674,13 @@ jobs:
           	private var warpPos: Vec3? = null
           	private var movedTick = 0
           	private var missTicks = 0
+          	private var mouseBase: Pair<Double, Double>? = null
+          	private var grabbedTicks = 0
+          	private var waitTicks = 0
+
+          	/** Milliseconds to game ticks of 50 ms, rounded up. Invalid input uses the default. */
+          	private fun delayTicks(text: String, default: Int, min: Int = 0): Int =
+          		((text.trim().toIntOrNull() ?: default).coerceIn(min, 10_000) + 49) / 50
           	private var lastWorld: Any? = null
           	private var target: BlockPos? = null
           	private var ticks = 0
@@ -778,6 +789,7 @@ jobs:
           	private fun stop() {
           		release()
           		phase = Phase.IDLE
+          		waitTicks = 0
           		target = null
           		skipped.clear()
           	}
@@ -800,6 +812,24 @@ jobs:
           		}.takeIf { it.isNotEmpty() }
           	}
 
+          	/**
+          	 * Real input only: movement keys or the mouse. The miner itself never touches these.
+          	 * The first half second after a menu closes is ignored.
+          	 */
+          	private fun playerTookOver(): Boolean {
+          		val mouse = MC.instance.mouseHandler
+          		if (++grabbedTicks <= 10) {
+          			mouseBase = mouse.xpos() to mouse.ypos()
+          			return false
+          		}
+          		val options = MC.instance.options
+          		val keys = listOf(options.keyUp, options.keyDown, options.keyLeft, options.keyRight, options.keyJump)
+          		if (keys.any { it.isDown }) return true
+          		val base = mouseBase ?: return false
+          		// A few pixels of tolerance so a bumped desk does not count.
+          		return Math.hypot(mouse.xpos() - base.first, mouse.ypos() - base.second) > 8
+          	}
+
           	@Subscribe
           	fun onTick(event: TickEvent) {
           		// Turn off after changing worlds or restarting, except during our own /warp.
@@ -808,15 +838,26 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
-          		          	
+          		if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {
+          			return disable("disabled on Hypixel, macros are not allowed there")
+          		}
           		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
-          		if (!MC.instance.mouseHandler.isMouseGrabbed) return release()
+          		if (!MC.instance.mouseHandler.isMouseGrabbed) {
+          			grabbedTicks = 0
+          			return release()
+          		}
+          		if (playerTookOver()) return disable("off (you moved or looked around)")
 
           		if (!TConfig.followRoute) {
           			phase = Phase.IDLE
           			if (event.tickCount % 100 == 0) skipped.clear()
           			mineNearby()
+          			return
+          		}
+
+          		if (waitTicks > 0) {
+          			waitTicks--
           			return
           		}
 
@@ -846,7 +887,7 @@ jobs:
 
           			Phase.MINE -> {
           				// Wait a few ticks without any target before moving on.
-          				if (mineNearby()) timer = 0 else if (++timer >= 10) next()
+          				if (mineNearby()) timer = 0 else if (++timer >= delayTicks(TConfig.leaveDelay, 500, 100)) next()
           			}
           		}
           	}
@@ -861,7 +902,7 @@ jobs:
           	}
 
           	/**
-          	 * True once we were moved and have settled for 2 seconds. Turns the miner off after 30 seconds
+          	 * True once we were moved and have settled for 1 second. Turns the miner off after 30 seconds
           	 * without any movement. If we already stood at the destination, a visible first point is enough.
           	 */
           	private fun warpFinished(command: String, firstPoint: BlockPos?): Boolean {
@@ -873,7 +914,7 @@ jobs:
           			warpPos = player.position()
           			movedTick = timer
           		}
-          		if (movedTick > 0) return timer - movedTick >= 40
+          		if (movedTick > 0) return timer - movedTick >= delayTicks(TConfig.commandDelay, 1000, 500)
           		if (timer >= 100 && firstPoint != null && aimPoint(firstPoint) != null) return true
           		if (timer >= 600) disable("$command did not move you, check the command")
           		return false
@@ -899,6 +940,7 @@ jobs:
           		timer = 0
           		target = null
           		skipped.clear()
+          		waitTicks = delayTicks(TConfig.arriveDelay, 0)
           		if (points[index].mine) phase = Phase.MINE else next()
           	}
 
@@ -922,7 +964,8 @@ jobs:
           			sneaking = true
           		}
           		// Give sneaking time to lower the camera before starting the turn.
-          		if (warpUseTick == 0 && timer >= 5) {
+          		val aimStart = delayTicks(TConfig.warpDelay, 250, 100)
+          		if (warpUseTick == 0 && timer >= aimStart) {
           			val aim = aimPoint(goal)
           			aimTarget = aim
           			val gameMode = MC.instance.gameMode
@@ -936,7 +979,7 @@ jobs:
           			}
           		}
           		if (warpUseTick != 0 && timer - warpUseTick == 3) releaseSneak()
-          		val timedOut = if (warpUseTick == 0) timer >= 40 else timer - warpUseTick >= 33
+          		val timedOut = if (warpUseTick == 0) timer >= aimStart + 35 else timer - warpUseTick >= 33
           		if (timedOut) {
           			release()
           			timer = 0
@@ -954,12 +997,12 @@ jobs:
           	}
 
           	/** A point on the block that is visible and within etherwarp range, or null. */
-          	private fun aimPoint(pos: BlockPos): Vec3? {
+          	private fun aimPoint(pos: BlockPos, range: Double = 61.0): Vec3? {
           		val player = MC.player ?: return null
           		val world = MC.world ?: return null
           		val eye = player.eyePosition
           		val center = Vec3.atCenterOf(pos)
-          		if (eye.distanceTo(center) > 61) return null
+          		if (eye.distanceTo(center) > range + 1) return null
           		val offsets = listOf(
           			Vec3(0.0, 0.49, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(0.49, 0.0, 0.0), Vec3(-0.49, 0.0, 0.0),
           			Vec3(0.0, 0.0, 0.49), Vec3(0.0, 0.0, -0.49), Vec3(0.0, -0.49, 0.0),
@@ -967,7 +1010,7 @@ jobs:
           		return offsets.map { center.add(it) }.firstOrNull { point ->
           			val end = eye.add(point.subtract(eye).scale(1.02))
           			val hit = world.clip(ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))
-          			hit.type == HitResult.Type.BLOCK && hit.blockPos == pos
+          			hit.type == HitResult.Type.BLOCK && hit.blockPos == pos && eye.distanceTo(hit.location) <= range
           		}
           	}
 
@@ -984,7 +1027,7 @@ jobs:
           			.asSequence()
           			.map { it.immutable() }
           			.filter { it != standing && it !in skipped && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
-          			.filter { isTerracotta(it) }
+          			.filter { isTerracotta(it) && aimPoint(it, reach) != null }
           			.minByOrNull { eye.distanceToSqr(Vec3.atCenterOf(it)) }
           	}
 
@@ -993,7 +1036,7 @@ jobs:
           		val player = MC.player ?: return false
           		val reach = player.blockInteractionRange()
           		val eye = player.eyePosition
-          		val current = target?.takeIf { isTerracotta(it) && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
+          		val current = target?.takeIf { isTerracotta(it) && aimPoint(it, reach) != null }
           			?: run {
           				releaseAttack()
           				ticks = 0
@@ -1007,7 +1050,7 @@ jobs:
           		}
 
           		player.inventory.selectedSlot = TConfig.slot - 1
-          		val aim = Vec3.atCenterOf(current)
+          		val aim = aimPoint(current, reach) ?: return skip(current)
           		aimTarget = aim
           		// The 10 second limit also covers the time spent turning.
           		if (++ticks > 200) return skip(current)
@@ -1055,8 +1098,16 @@ jobs:
               ".wisp-slot.description": "Right clicks this slot at wisp points. 0 skips it.",
               ".repeat": "Repeat Route",
               ".repeat.description": "After the last point, runs /is and starts again from /warp base.",
-              ".route": "Route",
-              ".route.description": "x,y,z,m,w separated by ; where m mines and w uses the wisp slot.",
+              ".route-v2": "Route",
+              ".arrive-delay": "Delay After Arriving (ms)",
+              ".arrive-delay.description": "Wait after an etherwarp before looking for terracotta. Steps of 50 ms.",
+              ".warp-delay": "Delay Before Etherwarp (ms)",
+              ".warp-delay.description": "Sneak this long before aiming. At least 100.",
+              ".leave-delay": "Delay Before Leaving (ms)",
+              ".leave-delay.description": "Wait with no terracotta left before moving on. At least 100.",
+              ".command-delay": "Delay After Commands (ms)",
+              ".command-delay.description": "Wait after /warp base or /is has moved you. At least 500.",
+              ".route-v2.description": "x,y,z,m,w separated by ; where m mines and w uses the wisp slot.",
           }
           lines = "".join(f'\n\t"firmament.config.terracotta-miner{k}": "{v}",' for k, v in entries.items())
           p.write_text(p.read_text(encoding="utf-8").replace("{", "{" + lines, 1), encoding="utf-8")
