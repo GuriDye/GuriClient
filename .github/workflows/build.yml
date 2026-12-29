@@ -637,6 +637,7 @@ jobs:
           /**
            * HuTaoClient: settings are in the /hutao GUI under Mining. /hutao terracotta on|off also works.
            * With "follow route" it runs /warp base, etherwarps from point to point and mines terracotta.
+           * For servers that allow macros. It refuses to run on Hypixel. Off by default.
            */
           object TerracottaMiner {
           	private const val DEFAULT_ROUTE = "-7,152,244; 17,149,269; 21,144,275,m,w; 26,152,287; 27,151,302; 23,152,308; 8,146,324,m,w; 11,148,334,m; 4,153,337,m; 6,147,350,m; -8,145,366,m,w; -28,150,365; -19,132,364; -27,130,367,m,w; -1,130,338; 21,122,354,m,w; 25,122,361,m; 32,124,355; 32,122,357,m; 46,124,372; 46,119,375,m,w; 40,125,378; 40,120,373,m; 60,125,363; 60,119,359,m; 60,133,356; 48,140,350; 51,139,344; 57,134,343; 74,148,342; 85,152,349; 84,150,348,m,w; 95,156,336; 102,150,334,m; 93,155,330; 93,150,325,m; 70,151,324,m"
@@ -837,7 +838,10 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
-          		          		val player = MC.player ?: return release()
+          		if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {
+          			return disable("disabled on Hypixel, macros are not allowed there")
+          		}
+          		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
           		if (!MC.instance.mouseHandler.isMouseGrabbed) {
           			grabbedTicks = 0
@@ -1317,7 +1321,8 @@ jobs:
           \tprivate var homeTicks = 0
 
           \tprivate fun onHypixel() =
-         
+          \t\tMC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true
+
           \t/** Another listed player within 5 blocks on every axis (10x10 area). NPCs are not listed. */
           \tprivate fun findNearbyPlayer(player: LocalPlayer) = MC.instance.level?.players()?.firstOrNull {
           \t\tit !== player && MC.instance.connection?.getPlayerInfo(it.uuid) != null &&
