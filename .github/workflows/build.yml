@@ -1,4 +1,4 @@
-name: build HuTaoClient
+name: build GuriClient
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -1114,6 +1114,125 @@ jobs:
           lines = "".join(f"\n\t{json.dumps('firmament.config.lowball' + k)}: {json.dumps(v)}," for k, v in entries.items())
           p.write_text(p.read_text(encoding="utf-8").replace("{", "{" + lines, 1), encoding="utf-8")
           PY
+      - name: GuriClient menu and name
+        working-directory: src
+        run: |
+          cat > src/main/kotlin/gui/GuriScreen.kt <<'KOTLIN'
+          package moe.nea.firmament.gui
+
+          import net.minecraft.client.gui.GuiGraphicsExtractor
+          import net.minecraft.client.gui.screens.Screen
+          import net.minecraft.client.input.MouseButtonEvent
+          import net.minecraft.network.chat.Component
+          import moe.nea.firmament.features.inventory.LowballHelper
+          import moe.nea.firmament.features.world.TerracottaMiner
+          import moe.nea.firmament.gui.config.AllConfigsGui
+
+          /** Pink card menu opened with /guri. */
+          class GuriScreen : Screen(Component.literal("GuriClient")) {
+          	private class Row(val name: String, val value: () -> String, val click: () -> Unit)
+
+          	private val miner = TerracottaMiner.TConfig
+          	private val lowball = LowballHelper.TConfig
+          	private var tab = 0
+          	private val tabs = listOf("Mining", "Items")
+
+          	private fun flag(value: Boolean) = if (value) "ON" else "OFF"
+
+          	private fun rows(): List<Row> = if (tab == 0) listOf(
+          		Row("Terracotta Miner", { flag(miner.enabled) }) { miner.enabled = !miner.enabled },
+          		Row("Follow Route", { flag(miner.followRoute) }) { miner.followRoute = !miner.followRoute },
+          		Row("Repeat Route", { flag(miner.repeat) }) { miner.repeat = !miner.repeat },
+          		Row("Glazed Terracotta", { flag(miner.glazed) }) { miner.glazed = !miner.glazed },
+          		Row("Mining Slot", { "${miner.slot}" }) { miner.slot = miner.slot % 9 + 1 },
+          		Row("Etherwarp Slot", { "${miner.warpSlot}" }) { miner.warpSlot = miner.warpSlot % 9 + 1 },
+          		Row("Wisp Slot", { "${miner.wispSlot}" }) { miner.wispSlot = (miner.wispSlot + 1) % 10 },
+          	) else listOf(
+          		Row("Lowball Helper", { flag(lowball.enabled) }) { lowball.enabled = !lowball.enabled },
+          	)
+
+          	private val left get() = width / 2 - 160
+          	private val top get() = height / 2 - 100
+
+          	override fun extractRenderState(context: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
+          		super.extractRenderState(context, mouseX, mouseY, delta)
+          		fun text(value: String, x: Int, y: Int, color: Int) =
+          			context.text(font, Component.literal(value), x, y, color, false)
+          		context.fill(left, top, left + 320, top + 200, 0xF8FFF5F9.toInt())
+          		context.fill(left, top, left + 320, top + 2, 0xFFDA79AA.toInt())
+          		text("GuriClient", left + 10, top + 10, 0xFFDA79AA.toInt())
+          		tabs.forEachIndexed { i, name ->
+          			val y = top + 30 + i * 22
+          			if (i == tab) context.fill(left + 6, y, left + 76, y + 18, 0xFFFADCE9.toInt())
+          			text(name, left + 14, y + 5, if (i == tab) 0xFFDA79AA.toInt() else 0xFF997E90.toInt())
+          		}
+          		rows().forEachIndexed { i, row ->
+          			val y = top + 30 + i * 22
+          			context.fill(left + 84, y, left + 312, y + 19, 0xFFFFFFFF.toInt())
+          			text(row.name, left + 92, y + 6, 0xFF352C36.toInt())
+          			val value = row.value()
+          			val color = if (value == "OFF") 0xFF997E90.toInt() else 0xFFDA79AA.toInt()
+          			text(value, left + 304 - font.width(value), y + 6, color)
+          		}
+          		text("All settings >", left + 92, top + 186, 0xFF997E90.toInt())
+          	}
+
+          	override fun mouseClicked(click: MouseButtonEvent, doubled: Boolean): Boolean {
+          		val x = click.x() - left
+          		val y = click.y() - top
+          		if (x in 6.0..76.0) {
+          			tabs.indices.firstOrNull { y - 30 - it * 22 in 0.0..18.0 }?.let { tab = it }
+          		} else if (x in 84.0..312.0) {
+          			rows().filterIndexed { i, _ -> y - 30 - i * 22 in 0.0..19.0 }.firstOrNull()?.let {
+          				it.click()
+          				miner.markDirty()
+          				lowball.markDirty()
+          			}
+          			if (y in 182.0..198.0) AllConfigsGui.showAllGuis()
+          		}
+          		return super.mouseClicked(click, doubled)
+          	}
+
+          	override fun isPauseScreen() = false
+          }
+          KOTLIN
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert old in s, f"not found in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+          for name in ["slot by", "glazed by", "followRoute by", "warpSlot by", "wispSlot by", "repeat by"]:
+              sub(miner, "val " + name, "var " + name)
+
+          rome = "src/main/kotlin/commands/rome.kt"
+          sub(rome, 'literal("hutao")', 'literal("guri")')
+          sub(rome, "thenExecute { AllConfigsGui.showAllGuis() }\n\t})",
+              "thenExecute { moe.nea.firmament.util.ScreenUtil.setScreenLater(moe.nea.firmament.gui.GuriScreen()) }\n\t})")
+
+          # display names only; config file names stay, so settings are kept
+          for f in pathlib.Path(".").rglob("*"):
+              if f.suffix in {".json", ".kt", ".kts", ".md"} and f.is_file():
+                  s = f.read_text(encoding="utf-8")
+                  n = s.replace("HuTaoClient", "GuriClient").replace("HuTao Lowball", "Guri Lowball").replace("/hutao", "/guri")
+                  if n != s:
+                      f.write_text(n, encoding="utf-8")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          path: myrepo
+      - name: replace icon
+        run: |
+          if [ -f myrepo/icon.png ]; then
+            cp myrepo/icon.png src/src/main/resources/assets/firmament/logo.png
+            echo "Icon replaced"
+          else
+            echo "::warning::icon.png not found, keeping the default icon"
+          fi
       - name: build
         working-directory: src
         run: |
@@ -1123,6 +1242,6 @@ jobs:
           rm -f build/libs/*sources*.jar build/libs/*-api.jar
       - uses: actions/upload-artifact@v4
         with:
-          name: HuTaoClient-jar
+          name: GuriClient-jar
           path: src/build/libs/*.jar
           if-no-files-found: error
