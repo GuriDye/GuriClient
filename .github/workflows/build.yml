@@ -808,9 +808,7 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
-          		if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {
-          			return disable("disabled on Hypixel, macros are not allowed there")
-          		}
+          		          	
           		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
           		if (!MC.instance.mouseHandler.isMouseGrabbed) return release()
