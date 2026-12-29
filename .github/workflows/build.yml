@@ -611,12 +611,17 @@ jobs:
           cat > src/main/kotlin/features/world/TerracottaMiner.kt <<'KOTLIN'
           package moe.nea.firmament.features.world
 
-          import net.minecraft.commands.arguments.EntityAnchorArgument
+          import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents
+          import net.minecraft.client.player.LocalPlayer
           import net.minecraft.core.BlockPos
           import net.minecraft.core.registries.BuiltInRegistries
           import net.minecraft.network.chat.Component
+          import net.minecraft.util.Mth
+          import net.minecraft.world.InteractionHand
+          import net.minecraft.world.level.ClipContext
           import net.minecraft.world.phys.BlockHitResult
           import net.minecraft.world.phys.HitResult
+          import net.minecraft.world.phys.Vec2
           import net.minecraft.world.phys.Vec3
           import moe.nea.firmament.annotations.Subscribe
           import moe.nea.firmament.commands.thenExecute
@@ -629,54 +634,295 @@ jobs:
 
           /**
            * HuTaoClient: settings are in the /hutao GUI under Mining. /hutao terracotta on|off also works.
-           * Mines terracotta within reach. Does not walk. Off by default.
+           * With "follow route" it runs /warp base, etherwarps from point to point and mines terracotta.
+           * For servers that allow macros. It refuses to run on Hypixel. Off by default.
            */
           object TerracottaMiner {
+          	private const val DEFAULT_ROUTE = "-7,151,243; 18,149,269; 21,144,276,m,w; 25,150,293; 8,146,324,m,w; 10,147,335,m; 6,147,349,m; -8,145,366,m,w; -28,130,368,m; -1,130,338; 21,122,352,m,w; 25,122,361,m; 32,122,356,m; 47,119,375,m,w; 39,120,373,m; 61,119,358,m; 60,133,356; 57,134,343; 74,148,342; 85,150,347,m,w; 103,150,333,m; 95,150,324,m; 69,151,323,m; 72,152,321,m; 79,147,311,w; 75,147,310,m; 98,154,297; 103,154,285,m,w"
+
           	@Config
           	object TConfig : ManagedConfig("terracotta-miner", Category.MINING) {
           		var enabled by toggle("enabled") { false }
           		val slot by integer("slot", 1, 9) { 1 }
           		val glazed by toggle("glazed") { false }
+          		val followRoute by toggle("follow-route") { true }
+          		val warpSlot by integer("warp-slot", 1, 9) { 2 }
+          		val wispSlot by integer("wisp-slot", 0, 9) { 0 }
+          		val repeat by toggle("repeat") { true }
+          		val route by string("route") { DEFAULT_ROUTE }
           	}
-          
+
+          	private enum class Phase { IDLE, WARP, TRAVEL, WISP, MINE, ISLAND }
+
+          	private class Point(val pos: BlockPos, val mine: Boolean, val wisp: Boolean)
+
+          	private var phase = Phase.IDLE
+          	private var points = listOf<Point>()
+          	private var index = 0
+          	private var timer = 0
+          	private var tries = 0
+          	private var warpUseTick = 0
+          	private var aimTarget: Vec3? = null
+          	private var lastAimFrame = 0L
           	private var lastWorld: Any? = null
           	private var target: BlockPos? = null
           	private var ticks = 0
           	private var pressing = false
+          	private var sneaking = false
           	private val skipped = mutableSetOf<BlockPos>()
-          
+
+          	init {
+          		LevelRenderEvents.BEFORE_GIZMOS.register { updateAim() }
+          	}
+
+          	private fun aimDelta(player: LocalPlayer, point: Vec3): Vec2 {
+          		val offset = point.subtract(player.eyePosition)
+          		val horizontal = Math.hypot(offset.x, offset.z)
+          		val yaw = Math.toDegrees(Math.atan2(offset.z, offset.x)).toFloat() - 90f
+          		val pitch = -Math.toDegrees(Math.atan2(offset.y, horizontal)).toFloat()
+          		return Vec2(Mth.wrapDegrees(yaw - player.yRot), pitch - player.xRot)
+          	}
+
+          	private fun isAligned(delta: Vec2, tolerance: Float): Boolean =
+          		kotlin.math.abs(delta.x) <= tolerance && kotlin.math.abs(delta.y) <= tolerance
+
+          	private fun updateAim() {
+          		val point = aimTarget
+          		val client = MC.instance
+          		val player = client.player
+          		if (point == null || player == null || !TConfig.enabled || MC.world !== lastWorld ||
+          			client.isPaused || !client.mouseHandler.isMouseGrabbed
+          		) {
+          			lastAimFrame = 0L
+          			return
+          		}
+          		val now = System.nanoTime()
+          		val previous = lastAimFrame
+          		lastAimFrame = now
+          		if (previous == 0L) return
+
+          		// DanClient AutoMithril scales the remaining angle by elapsed frame time.
+          		val delta = aimDelta(player, point)
+          		val seconds = ((now - previous) / 1_000_000_000f).coerceIn(0f, 0.1f)
+          		val step = if (isAligned(delta, 0.1f)) 1f else (8f * seconds).coerceAtMost(1f)
+          		player.turn(delta.x.toDouble() * step / 0.15, delta.y.toDouble() * step / 0.15)
+          	}
+
           	private fun setEnabled(value: Boolean) {
           		TConfig.enabled = value
           		TConfig.markDirty()
           	}
-          
+
+          	private fun say(text: String) = MC.sendChat(Component.literal("[Terracotta] $text"))
+
           	@Subscribe
           	fun onCommand(event: CommandEvent.SubCommand) {
           		event.subcommand("terracotta") {
           			thenLiteral("on") {
           				thenExecute {
           					setEnabled(true)
-          					MC.sendChat(Component.literal("Terracotta miner on (slot ${TConfig.slot})"))
+          					say("on")
           				}
           			}
           			thenLiteral("off") {
           				thenExecute {
           					setEnabled(false)
-          					MC.sendChat(Component.literal("Terracotta miner off"))
+          					say("off")
           				}
           			}
           		}
           	}
-          
-          	private fun release() {
+
+          	private fun releaseAttack() {
           		if (pressing) MC.instance.options.keyAttack.isDown = false
           		pressing = false
           	}
 
+          	private fun releaseSneak() {
+          		if (sneaking) MC.instance.options.keyShift.isDown = false
+          		sneaking = false
+          	}
+
+          	private fun release() {
+          		releaseAttack()
+          		releaseSneak()
+          		aimTarget = null
+          		lastAimFrame = 0L
+          	}
+
           	private fun stop() {
           		release()
+          		phase = Phase.IDLE
           		target = null
           		skipped.clear()
+          	}
+
+          	private fun disable(reason: String) {
+          		setEnabled(false)
+          		stop()
+          		say(reason)
+          	}
+
+          	private fun parseRoute(text: String): List<Point>? {
+          		return text.split(";").map { it.trim() }.filter { it.isNotEmpty() }.map { entry ->
+          			val parts = entry.split(",").map { it.trim() }
+          			if (parts.size < 3) return null
+          			val x = parts[0].toIntOrNull() ?: return null
+          			val y = parts[1].toIntOrNull() ?: return null
+          			val z = parts[2].toIntOrNull() ?: return null
+          			val flags = parts.drop(3)
+          			Point(BlockPos(x, y, z), "m" in flags, "w" in flags)
+          		}.takeIf { it.isNotEmpty() }
+          	}
+
+          	@Subscribe
+          	fun onTick(event: TickEvent) {
+          		// Turn off after changing worlds or restarting, except during our own /warp.
+          		if (MC.world !== lastWorld) {
+          			lastWorld = MC.world
+          			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
+          		}
+          		if (!TConfig.enabled) return stop()
+          		if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {
+          			return disable("disabled on Hypixel, macros are not allowed there")
+          		}
+          		val player = MC.player ?: return release()
+          		// Pause while any menu or chat is open.
+          		if (!MC.instance.mouseHandler.isMouseGrabbed) return release()
+
+          		if (!TConfig.followRoute) {
+          			phase = Phase.IDLE
+          			if (event.tickCount % 100 == 0) skipped.clear()
+          			mineNearby()
+          			return
+          		}
+
+          		when (phase) {
+          			Phase.IDLE -> {
+          				points = parseRoute(TConfig.route) ?: return disable("the route setting is invalid")
+          				release()
+          				phase = Phase.WARP
+          				timer = 0
+          				MC.sendCommand("warp base")
+          			}
+
+          			Phase.WARP -> if (++timer >= 60) {
+          				index = 0
+          				startTravel()
+          			}
+
+          			// Wait after /is, then start over with /warp base.
+          			Phase.ISLAND -> if (++timer >= 60) phase = Phase.IDLE
+
+          			Phase.TRAVEL -> travel()
+
+          			Phase.WISP -> {
+          				timer++
+          				if (timer == 1) player.inventory.selectedSlot = TConfig.wispSlot - 1
+          				if (timer == 5) MC.instance.gameMode?.useItem(player, InteractionHand.MAIN_HAND)
+          				if (timer >= 8) afterArrival()
+          			}
+
+          			Phase.MINE -> {
+          				// Wait a few ticks without any target before moving on.
+          				if (mineNearby()) timer = 0 else if (++timer >= 10) next()
+          			}
+          		}
+          	}
+
+          	private fun startTravel() {
+          		release()
+          		phase = Phase.TRAVEL
+          		timer = 0
+          		tries = 0
+          		warpUseTick = 0
+          	}
+
+          	private fun next() {
+          		index++
+          		if (index < points.size) return startTravel()
+          		if (!TConfig.repeat) return disable("route finished")
+          		release()
+          		phase = Phase.ISLAND
+          		timer = 0
+          		MC.sendCommand("is")
+          	}
+
+          	private fun afterArrival() {
+          		timer = 0
+          		target = null
+          		skipped.clear()
+          		if (points[index].mine) phase = Phase.MINE else next()
+          	}
+
+          	private fun travel() {
+          		val player = MC.player ?: return
+          		val point = points[index]
+          		val goal = point.pos
+          		val arrived = kotlin.math.abs(player.x - (goal.x + 0.5)) < 1.0 &&
+          			kotlin.math.abs(player.z - (goal.z + 0.5)) < 1.0 &&
+          			player.y - (goal.y + 1) in -0.6..1.2
+          		if (arrived) {
+          			release()
+          			timer = 0
+          			if (point.wisp && TConfig.wispSlot > 0) phase = Phase.WISP else afterArrival()
+          			return
+          		}
+          		if (warpUseTick == 0 && !sneaking) timer = 0
+          		timer++
+          		if (timer == 1) {
+          			player.inventory.selectedSlot = TConfig.warpSlot - 1
+          			MC.instance.options.keyShift.isDown = true
+          			sneaking = true
+          		}
+          		// Give sneaking time to lower the camera before starting the turn.
+          		if (warpUseTick == 0 && timer >= 5) {
+          			val aim = aimPoint(goal)
+          			aimTarget = aim
+          			val gameMode = MC.instance.gameMode
+          			if (aim != null && gameMode != null && isAligned(aimDelta(player, aim), 0.2f) &&
+          				isLookingAtWarpTarget(player, goal)
+          			) {
+          				gameMode.useItem(player, InteractionHand.MAIN_HAND)
+          				warpUseTick = timer
+          				aimTarget = null
+          				lastAimFrame = 0L
+          			}
+          		}
+          		if (warpUseTick != 0 && timer - warpUseTick == 3) releaseSneak()
+          		val timedOut = if (warpUseTick == 0) timer >= 40 else timer - warpUseTick >= 33
+          		if (timedOut) {
+          			release()
+          			timer = 0
+          			warpUseTick = 0
+          			if (++tries >= 3) disable("could not reach point ${index + 1} (${goal.x}, ${goal.y}, ${goal.z})")
+          		}
+          	}
+
+          	private fun isLookingAtWarpTarget(player: LocalPlayer, goal: BlockPos): Boolean {
+          		val world = MC.world ?: return false
+          		val eye = player.eyePosition
+          		val end = eye.add(player.lookAngle.scale(62.0))
+          		val hit = world.clip(ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))
+          		return hit.type == HitResult.Type.BLOCK && hit.blockPos == goal
+          	}
+
+          	/** A point on the block that is visible and within etherwarp range, or null. */
+          	private fun aimPoint(pos: BlockPos): Vec3? {
+          		val player = MC.player ?: return null
+          		val world = MC.world ?: return null
+          		val eye = player.eyePosition
+          		val center = Vec3.atCenterOf(pos)
+          		if (eye.distanceTo(center) > 61) return null
+          		val offsets = listOf(
+          			Vec3(0.0, 0.49, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(0.49, 0.0, 0.0), Vec3(-0.49, 0.0, 0.0),
+          			Vec3(0.0, 0.0, 0.49), Vec3(0.0, 0.0, -0.49), Vec3(0.0, -0.49, 0.0),
+          		)
+          		return offsets.map { center.add(it) }.firstOrNull { point ->
+          			val end = eye.add(point.subtract(eye).scale(1.02))
+          			val hit = world.clip(ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))
+          			hit.type == HitResult.Type.BLOCK && hit.blockPos == pos
+          		}
           	}
 
           	private fun isTerracotta(pos: BlockPos): Boolean {
@@ -687,60 +933,58 @@ jobs:
 
           	private fun findTarget(eye: Vec3, feet: BlockPos, reach: Double): BlockPos? {
           		val r = reach.toInt() + 1
-          		return BlockPos.betweenClosed(feet.offset(-r, 0, -r), feet.offset(r, r + 2, r))
+          		val standing = feet.below()
+          		return BlockPos.betweenClosed(feet.offset(-r, -2, -r), feet.offset(r, r + 2, r))
           			.asSequence()
           			.map { it.immutable() }
-          			.filter { it !in skipped && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
+          			.filter { it != standing && it !in skipped && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
           			.filter { isTerracotta(it) }
           			.minByOrNull { eye.distanceToSqr(Vec3.atCenterOf(it)) }
           	}
 
-          	@Subscribe
-          	fun onTick(event: TickEvent) {
-          		// Always turn off after joining or changing worlds, also after a game restart.
-          		if (MC.world !== lastWorld) {
-          			lastWorld = MC.world
-          			if (TConfig.enabled) setEnabled(false)
-          		}
-          		if (!TConfig.enabled) return stop()
-          		val selected = TConfig.slot - 1
-          		val player = MC.player ?: return stop()
-          		// Pause while any menu or chat is open.
-          		if (!MC.instance.mouseHandler.isMouseGrabbed) return release()
-
+          	/** Mines one block at a time. Returns false when nothing is left in reach. */
+          	private fun mineNearby(): Boolean {
+          		val player = MC.player ?: return false
           		val reach = player.blockInteractionRange()
           		val eye = player.eyePosition
-          		if (event.tickCount % 100 == 0) skipped.clear()
-
           		val current = target?.takeIf { isTerracotta(it) && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
+          			?: run {
+          				releaseAttack()
+          				ticks = 0
+          				findTarget(eye, player.blockPosition(), reach).also { target = it }
+          			}
           		if (current == null) {
-          			release()
-          			target = findTarget(eye, player.blockPosition(), reach)
-          			ticks = 0
-          			val next = target ?: return
-          			player.inventory.selectedSlot = selected
-          			player.lookAt(EntityAnchorArgument.Anchor.EYES, Vec3.atCenterOf(next))
-          			return // the crosshair updates before the next tick
+          			aimTarget = null
+          			lastAimFrame = 0L
+          			return false
           		}
 
-          		player.inventory.selectedSlot = selected
-          		player.lookAt(EntityAnchorArgument.Anchor.EYES, Vec3.atCenterOf(current))
+          		player.inventory.selectedSlot = TConfig.slot - 1
+          		val aim = Vec3.atCenterOf(current)
+          		aimTarget = aim
+          		if (!isAligned(aimDelta(player, aim), 0.75f)) {
+          			releaseAttack()
+          			return true
+          		}
           		val hit = MC.instance.hitResult as? BlockHitResult
           		val aimed = hit != null && hit.type == HitResult.Type.BLOCK && hit.blockPos == current
           		ticks++
           		// Give up on blocks that are hidden or take longer than 10 seconds.
           		if ((!aimed && ticks > 3) || ticks > 200) {
-          			release()
+          			releaseAttack()
           			skipped.add(current)
           			target = null
-          			return
+          			aimTarget = null
+          			lastAimFrame = 0L
+          			return true
           		}
           		if (aimed) {
           			MC.instance.options.keyAttack.isDown = true
           			pressing = true
           		} else {
-          			release()
+          			releaseAttack()
           		}
+          		return true
           	}
           }
           KOTLIN
@@ -755,6 +999,15 @@ jobs:
               ".slot.description": "Slot (1-9) to hold while mining.",
               ".glazed": "Include Glazed Terracotta",
               ".glazed.description": "Also mine glazed terracotta.",
+              ".follow-route": "Follow Route",
+              ".follow-route.description": "Runs /warp base, etherwarps along the route and mines at mine points. Not allowed on Hypixel.",
+              ".warp-slot": "Etherwarp Item Slot",
+              ".wisp-slot": "Wisp Item Slot",
+              ".wisp-slot.description": "Right clicks this slot at wisp points. 0 skips it.",
+              ".repeat": "Repeat Route",
+              ".repeat.description": "After the last point, runs /is and starts again from /warp base.",
+              ".route": "Route",
+              ".route.description": "x,y,z,m,w separated by ; where m mines and w uses the wisp slot.",
           }
           lines = "".join(f'\n\t"firmament.config.terracotta-miner{k}": "{v}",' for k, v in entries.items())
           p.write_text(p.read_text(encoding="utf-8").replace("{", "{" + lines, 1), encoding="utf-8")
