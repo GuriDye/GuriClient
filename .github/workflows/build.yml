@@ -628,9 +628,11 @@ jobs:
           import moe.nea.firmament.commands.thenLiteral
           import moe.nea.firmament.events.CommandEvent
           import moe.nea.firmament.events.TickEvent
+          import moe.nea.firmament.events.WorldRenderLastEvent
           import moe.nea.firmament.util.MC
           import moe.nea.firmament.util.data.Config
           import moe.nea.firmament.util.data.ManagedConfig
+          import moe.nea.firmament.util.render.RenderInWorldContext
 
           /**
            * HuTaoClient: settings are in the /hutao GUI under Mining. /hutao terracotta on|off also works.
@@ -664,6 +666,10 @@ jobs:
           	private var warpUseTick = 0
           	private var aimTarget: Vec3? = null
           	private var lastAimFrame = 0L
+          	private var warpWorld: Any? = null
+          	private var warpPos: Vec3? = null
+          	private var movedTick = 0
+          	private var missTicks = 0
           	private var lastWorld: Any? = null
           	private var target: BlockPos? = null
           	private var ticks = 0
@@ -706,6 +712,25 @@ jobs:
           		val seconds = ((now - previous) / 1_000_000_000f).coerceIn(0f, 0.1f)
           		val step = if (isAligned(delta, 0.1f)) 1f else (8f * seconds).coerceAtMost(1f)
           		player.turn(delta.x.toDouble() * step / 0.15, delta.y.toDouble() * step / 0.15)
+          	}
+
+          	/** Outlines the block being mined (green) and the current route point (yellow). */
+          	@Subscribe
+          	fun onWorldRender(event: WorldRenderLastEvent) {
+          		if (!TConfig.enabled) return
+          		val mining = target
+          		val point = if (TConfig.followRoute && (phase == Phase.TRAVEL || phase == Phase.MINE)) points.getOrNull(index) else null
+          		if (mining == null && point == null) return
+          		RenderInWorldContext.renderInWorld(event) {
+          			if (mining != null) {
+          				block(mining, 0x5000FF00)
+          				wireframeCube(mining, 4F)
+          			}
+          			if (point != null) {
+          				block(point.pos, 0x50FFFF00)
+          				wireframeCube(point.pos, 4F)
+          			}
+          		}
           	}
 
           	private fun setEnabled(value: Boolean) {
@@ -801,18 +826,16 @@ jobs:
           			Phase.IDLE -> {
           				points = parseRoute(TConfig.route) ?: return disable("the route setting is invalid")
           				release()
-          				phase = Phase.WARP
-          				timer = 0
-          				MC.sendCommand("warp base")
+          				sendWarp(Phase.WARP, "warp base")
           			}
 
-          			Phase.WARP -> if (++timer >= 60) {
+          			Phase.WARP -> if (warpFinished("/warp base", points.first().pos)) {
           				index = 0
           				startTravel()
           			}
 
-          			// Wait after /is, then start over with /warp base.
-          			Phase.ISLAND -> if (++timer >= 60) phase = Phase.IDLE
+          			// After /is, start over with /warp base.
+          			Phase.ISLAND -> if (warpFinished("/is", null)) phase = Phase.IDLE
 
           			Phase.TRAVEL -> travel()
 
@@ -830,6 +853,34 @@ jobs:
           		}
           	}
 
+          	private fun sendWarp(next: Phase, command: String) {
+          		phase = next
+          		timer = 0
+          		movedTick = 0
+          		warpWorld = MC.world
+          		warpPos = MC.player?.position()
+          		MC.sendCommand(command)
+          	}
+
+          	/**
+          	 * True once we were moved and have settled for 2 seconds. Turns the miner off after 30 seconds
+          	 * without any movement. If we already stood at the destination, a visible first point is enough.
+          	 */
+          	private fun warpFinished(command: String, firstPoint: BlockPos?): Boolean {
+          		val player = MC.player ?: return false
+          		timer++
+          		val before = warpPos
+          		if (MC.world !== warpWorld || before == null || player.position().distanceTo(before) > 5) {
+          			warpWorld = MC.world
+          			warpPos = player.position()
+          			movedTick = timer
+          		}
+          		if (movedTick > 0) return timer - movedTick >= 40
+          		if (timer >= 100 && firstPoint != null && aimPoint(firstPoint) != null) return true
+          		if (timer >= 600) disable("$command did not move you, check the command")
+          		return false
+          	}
+
           	private fun startTravel() {
           		release()
           		phase = Phase.TRAVEL
@@ -843,9 +894,7 @@ jobs:
           		if (index < points.size) return startTravel()
           		if (!TConfig.repeat) return disable("route finished")
           		release()
-          		phase = Phase.ISLAND
-          		timer = 0
-          		MC.sendCommand("is")
+          		sendWarp(Phase.ISLAND, "is")
           	}
 
           	private fun afterArrival() {
@@ -868,7 +917,6 @@ jobs:
           			if (point.wisp && TConfig.wispSlot > 0) phase = Phase.WISP else afterArrival()
           			return
           		}
-          		if (warpUseTick == 0 && !sneaking) timer = 0
           		timer++
           		if (timer == 1) {
           			player.inventory.selectedSlot = TConfig.warpSlot - 1
@@ -951,6 +999,7 @@ jobs:
           			?: run {
           				releaseAttack()
           				ticks = 0
+          				missTicks = 0
           				findTarget(eye, player.blockPosition(), reach).also { target = it }
           			}
           		if (current == null) {
@@ -962,28 +1011,30 @@ jobs:
           		player.inventory.selectedSlot = TConfig.slot - 1
           		val aim = Vec3.atCenterOf(current)
           		aimTarget = aim
+          		// The 10 second limit also covers the time spent turning.
+          		if (++ticks > 200) return skip(current)
           		if (!isAligned(aimDelta(player, aim), 0.75f)) {
           			releaseAttack()
           			return true
           		}
           		val hit = MC.instance.hitResult as? BlockHitResult
-          		val aimed = hit != null && hit.type == HitResult.Type.BLOCK && hit.blockPos == current
-          		ticks++
-          		// Give up on blocks that are hidden or take longer than 10 seconds.
-          		if ((!aimed && ticks > 3) || ticks > 200) {
+          		if (hit == null || hit.type != HitResult.Type.BLOCK || hit.blockPos != current) {
           			releaseAttack()
-          			skipped.add(current)
-          			target = null
-          			aimTarget = null
-          			lastAimFrame = 0L
-          			return true
+          			// Hidden behind another block.
+          			return if (++missTicks > 3) skip(current) else true
           		}
-          		if (aimed) {
-          			MC.instance.options.keyAttack.isDown = true
-          			pressing = true
-          		} else {
-          			releaseAttack()
-          		}
+          		missTicks = 0
+          		MC.instance.options.keyAttack.isDown = true
+          		pressing = true
+          		return true
+          	}
+
+          	private fun skip(pos: BlockPos): Boolean {
+          		releaseAttack()
+          		skipped.add(pos)
+          		target = null
+          		aimTarget = null
+          		lastAimFrame = 0L
           		return true
           	}
           }
@@ -1074,3 +1125,4 @@ jobs:
         with:
           name: HuTaoClient-jar
           path: src/build/libs/*.jar
+          if-no-files-found: error
