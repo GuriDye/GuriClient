@@ -637,7 +637,6 @@ jobs:
           /**
            * HuTaoClient: settings are in the /hutao GUI under Mining. /hutao terracotta on|off also works.
            * With "follow route" it runs /warp base, etherwarps from point to point and mines terracotta.
-           * For servers that allow macros. It refuses to run on Hypixel. Off by default.
            */
           object TerracottaMiner {
           	private const val DEFAULT_ROUTE = "-7,152,244; 17,149,269; 21,144,275,m,w; 26,152,287; 27,151,302; 23,152,308; 8,146,324,m,w; 11,148,334,m; 4,153,337,m; 6,147,350,m; -8,145,366,m,w; -28,150,365; -19,132,364; -27,130,367,m,w; -1,130,338; 21,122,354,m,w; 25,122,361,m; 32,124,355; 32,122,357,m; 46,124,372; 46,119,375,m,w; 40,125,378; 40,120,373,m; 60,125,363; 60,119,359,m; 60,133,356; 48,140,350; 51,139,344; 57,134,343; 74,148,342; 85,152,349; 84,150,348,m,w; 95,156,336; 102,150,334,m; 93,155,330; 93,150,325,m; 70,151,324,m"
@@ -838,10 +837,7 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
-          		if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {
-          			return disable("disabled on Hypixel, macros are not allowed there")
-          		}
-          		val player = MC.player ?: return release()
+          		          		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
           		if (!MC.instance.mouseHandler.isMouseGrabbed) {
           			grabbedTicks = 0
@@ -1270,6 +1266,133 @@ jobs:
                   n = s.replace("HuTaoClient", "GuriClient").replace("HuTao Lowball", "Guri Lowball").replace("/hutao", "/guri")
                   if n != s:
                       f.write_text(n, encoding="utf-8")
+          PY
+      - name: add player warp and macro checking
+        working-directory: src
+        run: |
+          cat > src/main/java/moe/nea/firmament/mixins/TerracottaServerMovePatch.java <<'JAVA'
+          package moe.nea.firmament.mixins;
+
+          import moe.nea.firmament.features.world.TerracottaMiner;
+          import net.minecraft.client.multiplayer.ClientPacketListener;
+          import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+          import net.minecraft.network.protocol.game.ClientboundPlayerRotationPacket;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPacketListener.class)
+          public class TerracottaServerMovePatch {
+              // TAIL runs on the main thread only.
+              @Inject(method = "handleMovePlayer", at = @At("TAIL"))
+              private void onServerTeleport(ClientboundPlayerPositionPacket packet, CallbackInfo ci) {
+                  TerracottaMiner.INSTANCE.onServerMoved("teleported");
+              }
+
+              @Inject(method = "handleRotatePlayer", at = @At("TAIL"))
+              private void onServerRotate(ClientboundPlayerRotationPacket packet, CallbackInfo ci) {
+                  TerracottaMiner.INSTANCE.onServerMoved("rotated");
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+
+          sub(miner, 'string("command-delay") { "1000" }\n',
+              'string("command-delay") { "1000" }\n'
+              '\t\tvar playerWarp by toggle("player-warp") { false }\n'
+              '\t\tvar macroCheck by toggle("macro-check") { false }\n')
+
+          sub(miner, "\t@Subscribe\n\tfun onTick(event: TickEvent) {\n",
+              '''\tprivate var nearbyTicks = 0
+          \tprivate var homeTicks = 0
+
+          \tprivate fun onHypixel() =
+         
+          \t/** Another listed player within 5 blocks on every axis (10x10 area). NPCs are not listed. */
+          \tprivate fun findNearbyPlayer(player: LocalPlayer) = MC.instance.level?.players()?.firstOrNull {
+          \t\tit !== player && MC.instance.connection?.getPlayerInfo(it.uuid) != null &&
+          \t\t\tkotlin.math.abs(it.x - player.x) <= 5 &&
+          \t\t\tkotlin.math.abs(it.y - player.y) <= 5 &&
+          \t\t\tkotlin.math.abs(it.z - player.z) <= 5
+          \t}
+
+          \t/** Called by TerracottaServerMovePatch when the server moves or turns us. */
+          \tfun onServerMoved(kind: String) {
+          \t\tif (!TConfig.enabled || !TConfig.macroCheck || onHypixel() || MC.world !== lastWorld) return
+          \t\t// Our own /warp, /is and etherwarps are expected.
+          \t\tval expected = TConfig.followRoute && (phase == Phase.WARP || phase == Phase.ISLAND ||
+          \t\t\t(phase == Phase.TRAVEL && warpUseTick != 0))
+          \t\tif (expected) return
+          \t\tval time = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+          \t\tdisable("macro check: the server $kind you at $time")
+          \t\tMC.instance.soundManager.play(
+          \t\t\tnet.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
+          \t\t\t\tnet.minecraft.sounds.SoundEvents.ANVIL_LAND, 1f))
+          \t\thomeTicks = 40
+          \t}
+
+          \t@Subscribe
+          \tfun onTick(event: TickEvent) {
+          ''')
+
+          sub(miner, "\t\t\tlastWorld = MC.world\n", "\t\t\tlastWorld = MC.world\n\t\t\thomeTicks = 0\n\t\t\tnearbyTicks = 0\n")
+
+          sub(miner, "\t\tif (!TConfig.enabled) return stop()\n",
+              '''\t\t// Delayed /warp home after a macro check. Turning the miner on again cancels it.
+          \t\tif (TConfig.enabled) homeTicks = 0
+          \t\telse if (homeTicks > 0 && --homeTicks == 0 && !onHypixel()) MC.sendCommand("warp home")
+          \t\tif (!TConfig.enabled) {
+          \t\t\tnearbyTicks = 0
+          \t\t\treturn stop()
+          \t\t}
+          ''')
+
+          sub(miner, 'if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {', "if (onHypixel()) {")
+
+          sub(miner, "\t\tval player = MC.player ?: return release()\n",
+              '''\t\tval player = MC.player ?: return release()
+          \t\tval other = if (TConfig.playerWarp) findNearbyPlayer(player) else null
+          \t\tif (other == null) nearbyTicks = 0
+          \t\telse if (++nearbyTicks >= 80) {
+          \t\t\tnearbyTicks = 0
+          \t\t\tdisable("off (${other.name.string} stayed nearby), running /warp home")
+          \t\t\tMC.sendCommand("warp home")
+          \t\t\treturn
+          \t\t}
+          ''')
+
+          gui = "src/main/kotlin/gui/GuriScreen.kt"
+          sub(gui, '(miner.wispSlot + 1) % 10 },\n',
+              '(miner.wispSlot + 1) % 10 },\n'
+              '\t\tRow("Player Warp", { flag(miner.playerWarp) }) { miner.playerWarp = !miner.playerWarp },\n'
+              '\t\tRow("Macro Checking", { flag(miner.macroCheck) }) { miner.macroCheck = !miner.macroCheck },\n')
+          # taller panel for the two new rows
+          sub(gui, "height / 2 - 100", "height / 2 - 122")
+          sub(gui, "top + 200,", "top + 244,")
+          sub(gui, "top + 186,", "top + 230,")
+          sub(gui, "182.0..198.0", "226.0..242.0")
+
+          entries = {
+              "player-warp": "Player Warp",
+              "player-warp.description": "If another player stays within the 10x10 area around you for 4 seconds, stops and runs /warp home. Not on Hypixel.",
+              "macro-check": "Macro Checking",
+              "macro-check.description": "If the server unexpectedly teleports or rotates you, turns the miner off, alerts you and runs /warp home. Not on Hypixel.",
+          }
+          lines = "".join(f'\n\t"firmament.config.terracotta-miner.{k}": "{v}",' for k, v in entries.items())
+          sub("translations/en_us.json", "{\n\t\"firmament.config.lowball", "{" + lines + "\n\t\"firmament.config.lowball")
+
+          sub("GURICLIENT.md" if pathlib.Path("GURICLIENT.md").exists() else "HUTAOCLIENT.md",
+              "terracotta miner.\n", "terracotta miner, player warp and macro checking (ported from DanClient, CC0).\n")
           PY
       - uses: actions/checkout@v4
         with:
