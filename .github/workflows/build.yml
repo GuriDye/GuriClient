@@ -1,14 +1,16 @@
 name: build GuriClient
 on: [push, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 25
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: get source
         run: |
           git clone --filter=blob:none https://github.com/FirmamentMC/Firmament.git src
@@ -1261,7 +1263,10 @@ jobs:
               "thenExecute { moe.nea.firmament.util.ScreenUtil.setScreenLater(moe.nea.firmament.gui.GuriScreen()) }\n\t})")
 
           # display names only; config file names stay, so settings are kept
-          for f in pathlib.Path(".").rglob("*"):
+          # only the mod itself, not .git, docs or the website
+          files = [*pathlib.Path("src").rglob("*"), *pathlib.Path("translations").rglob("*"),
+                   pathlib.Path("settings.gradle.kts"), pathlib.Path("HUTAOCLIENT.md")]
+          for f in files:
               if f.suffix in {".json", ".kt", ".kts", ".md"} and f.is_file():
                   s = f.read_text(encoding="utf-8")
                   n = s.replace("HuTaoClient", "GuriClient").replace("HuTao Lowball", "Guri Lowball").replace("/hutao", "/guri")
@@ -1687,7 +1692,263 @@ jobs:
           note = next(n for n in ["GURICLIENT.md", "HUTAOCLIENT.md"] if pathlib.Path(n).exists())
           sub(note, "ported from DanClient, CC0).\n", "ported from DanClient, CC0), auto refuel (ported from DanClient, CC0).\n")
           PY
-      - uses: actions/checkout@v4
+      - name: fix toggle sneak and refuel threshold
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+          refuel = "src/main/kotlin/features/world/AutoRefuel.kt"
+
+          # With Toggle Sneak on, every press flips the key and a release does nothing.
+          # So only press it when the state really has to change.
+          sub(miner, "\tprivate fun releaseSneak() {\n\t\tif (sneaking) MC.instance.options.keyShift.isDown = false\n",
+              "\t/** Returns true if the key state was changed. */\n"
+              "\tprivate fun setSneak(down: Boolean): Boolean {\n"
+              "\t\tval options = MC.instance.options\n"
+              "\t\tval key = options.keyShift\n"
+              "\t\tif (key.isDown == down) return false\n"
+              "\t\tif (options.toggleCrouch().get()) key.isDown = true else key.isDown = down\n"
+              "\t\treturn true\n"
+              "\t}\n\n"
+              "\tprivate fun releaseSneak() {\n\t\tif (sneaking) setSneak(false)\n")
+          sub(miner, "\t\t\tMC.instance.options.keyShift.isDown = true\n\t\t\tsneaking = true\n",
+              "\t\t\tsneaking = setSneak(true)\n")
+
+          # Do not refuel a drill whose tank is smaller than the threshold.
+          sub(miner, "\t\t\tval fuel = AutoRefuel.fuelOf(player.inventory.getItem(TConfig.slot - 1))\n"
+                     "\t\t\tif (fuel >= 0 && fuel <= TConfig.refuelBelow) {\n",
+              "\t\t\tval drill = player.inventory.getItem(TConfig.slot - 1)\n"
+              "\t\t\tval fuel = AutoRefuel.fuelOf(drill)\n"
+              "\t\t\tif (fuel >= 0 && fuel <= AutoRefuel.threshold(drill, TConfig.refuelBelow)) {\n")
+          sub(refuel, "\t/** drill and phone are inventory indexes, 0 to 8. */\n",
+              '\tprivate val maxFuelLore = "Fuel:\\\\s*[\\\\d,]+\\\\s*/\\\\s*([\\\\d,.]+)\\\\s*([kKmM]?)".toRegex()\n\n'
+              '\t/** Tank size from the lore, for example "Fuel: 2,500/3k". -1 if unknown. */\n'
+              "\tfun maxFuelOf(stack: ItemStack): Int {\n"
+              "\t\tif (stack.isEmpty) return -1\n"
+              "\t\tfor (line in stack.get(DataComponents.LORE)?.lines ?: return -1) {\n"
+              "\t\t\tval match = maxFuelLore.find(line.unformattedString) ?: continue\n"
+              '\t\t\tval number = match.groupValues[1].replace(",", "").toDoubleOrNull() ?: return -1\n'
+              "\t\t\tval factor = when (match.groupValues[2].lowercase()) {\n"
+              '\t\t\t\t"k" -> 1_000.0\n'
+              '\t\t\t\t"m" -> 1_000_000.0\n'
+              "\t\t\t\telse -> 1.0\n"
+              "\t\t\t}\n"
+              "\t\t\treturn (number * factor).toInt()\n"
+              "\t\t}\n"
+              "\t\treturn -1\n"
+              "\t}\n\n"
+              "\t/** Never above half the tank, or a nearly full drill would be refueled again and again. */\n"
+              "\tfun threshold(stack: ItemStack, wanted: Int): Int {\n"
+              "\t\tval max = maxFuelOf(stack)\n"
+              "\t\treturn if (max > 0) minOf(wanted, max / 2) else wanted\n"
+              "\t}\n\n"
+              "\t/** drill and phone are inventory indexes, 0 to 8. */\n")
+
+          sub("translations/en_us.json", "Refuels once the drill has this much fuel or less.",
+              "Refuels once the drill has this much fuel or less. Never more than half the tank.")
+          PY
+      - name: fix review findings
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          lowball = "src/main/kotlin/features/inventory/LowballHelper.kt"
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+          refuel = "src/main/kotlin/features/world/AutoRefuel.kt"
+          gui = "src/main/kotlin/gui/GuriScreen.kt"
+          mixin = "src/main/java/moe/nea/firmament/mixins/TerracottaServerMovePatch.java"
+
+          # --- Lowball: a failed import of the old rates file must stay visible.
+          sub(lowball, "\tprivate var imported = false\n",
+              "\tprivate var imported = false\n\tprivate var importFailed = false\n")
+          sub(lowball, "\t\t\tconfigError = true\n", "\t\t\timportFailed = true\n")
+          sub(lowball, '\t\tif (configError) lines.add("! a lowball setting is invalid, check the GUI")\n',
+              '\t\tif (configError) lines.add("! a lowball setting is invalid, check the GUI")\n'
+              '\t\tif (importFailed) lines.add("! old rates file could not be imported (kept as .old)")\n')
+
+          # --- Lowball: move the old file away first, so a later error cannot cause a re-import every launch.
+          sub(lowball, "\t\t\tval old = json.decodeFromString(Rates.serializer(), path.readText())\n",
+              "\t\t\tval text = path.readText()\n"
+              '\t\t\tpath.moveTo(path.resolveSibling("hutaoclient-rates.json.old"), overwrite = true)\n'
+              "\t\t\tval old = json.decodeFromString(Rates.serializer(), text)\n")
+          sub(lowball, '\t\t\tpath.moveTo(path.resolveSibling("hutaoclient-rates.json.old"), overwrite = true)\n\t\t} catch',
+              "\t\t} catch")
+
+          # --- Lowball: the slot cost file is read at most every 30 s while missing, every 10 min otherwise.
+          sub(lowball, "\t\tif (slotCosts.isEmpty() || now - slotCostsTime > 600_000) {\n",
+              "\t\tval maxAge = if (slotCosts.isEmpty()) 30_000 else 600_000\n"
+              "\t\tif (slotCostsTime == 0L || now - slotCostsTime > maxAge) {\n")
+
+          # --- Lowball: reset keeps the on/off switch and refreshes the open settings screen.
+          sub(lowball, "\t\t\tsortedOptions.forEach { resetOption(it) }\n\t\t\tmarkDirty()\n",
+              '\t\t\tsortedOptions.filter { it.propertyName != "enabled" }.forEach { resetOption(it) }\n'
+              "\t\t\tmarkDirty()\n\t\t\treloadGui()\n")
+
+          # --- Lowball: show 7.5 as 7.5, not 7.
+          sub(lowball, 'val percent = if (range.min == range.max) "${range.min.toInt()}" else "${range.min.toInt()}~${range.max.toInt()}"',
+              'val percent = if (range.min == range.max) show(range.min) else "${show(range.min)}~${show(range.max)}"')
+
+          # --- Lowball: analyse each item at most once per second instead of every frame.
+          sub(lowball, "\t@Subscribe\n\tfun onRender(event: ScreenRenderPostEvent) {\n",
+              "\tprivate class Cached(val stack: ItemStack, val count: Int, val entry: Entry?, val time: Long)\n\n"
+              "\t/** Trade slot to its last result. */\n"
+              "\tprivate val analysed = HashMap<Int, Cached>()\n\n"
+              "\t@Subscribe\n\tfun onRender(event: ScreenRenderPostEvent) {\n")
+          sub(lowball, "\t\tif (!SlotLocking.isTradeScreen(screen)) return\n",
+              "\t\tif (!SlotLocking.isTradeScreen(screen)) {\n\t\t\tanalysed.clear()\n\t\t\treturn\n\t\t}\n")
+          sub(lowball, "\t\t\t.map { container.getItem(it) }\n\t\t\t.filter { !it.isEmpty }\n\t\t\t.mapNotNull { analyse(it) }\n",
+              "\t\t\t.mapNotNull { slot ->\n"
+              "\t\t\t\tval stack = container.getItem(slot)\n"
+              "\t\t\t\tif (stack.isEmpty) return@mapNotNull null\n"
+              "\t\t\t\tval now = System.currentTimeMillis()\n"
+              "\t\t\t\tval cached = analysed[slot]\n"
+              "\t\t\t\tif (cached != null && cached.stack === stack && cached.count == stack.count && now - cached.time < 1000) cached.entry\n"
+              "\t\t\t\telse analyse(stack).also { analysed[slot] = Cached(stack, stack.count, it, now) }\n"
+              "\t\t\t}\n")
+
+          # --- Miner: per-frame turning split out, plus /guri terracotta aimtest to check turning on its own.
+          old_aim = (
+              "\tprivate fun updateAim() {\n"
+              "\t\tval point = aimTarget\n"
+              "\t\tval client = MC.instance\n"
+              "\t\tval player = client.player\n"
+              "\t\tif (point == null || player == null || !TConfig.enabled || MC.world !== lastWorld ||\n"
+              "\t\t\tclient.isPaused || !client.mouseHandler.isMouseGrabbed\n"
+              "\t\t) {\n"
+              "\t\t\tlastAimFrame = 0L\n"
+              "\t\t\treturn\n"
+              "\t\t}\n"
+              "\t\tval now = System.nanoTime()\n"
+              "\t\tval previous = lastAimFrame\n"
+              "\t\tlastAimFrame = now\n"
+              "\t\tif (previous == 0L) return\n"
+              "\n"
+              "\t\t// DanClient AutoMithril scales the remaining angle by elapsed frame time.\n"
+              "\t\tval delta = aimDelta(player, point)\n"
+              "\t\tval seconds = ((now - previous) / 1_000_000_000f).coerceIn(0f, 0.1f)\n"
+              "\t\tval step = if (isAligned(delta, 0.1f)) 1f else (8f * seconds).coerceAtMost(1f)\n"
+              "\t\tplayer.turn(delta.x.toDouble() * step / 0.15, delta.y.toDouble() * step / 0.15)\n"
+              "\t}\n")
+          new_aim = (
+              "\tprivate var aimTestTicks = 0\n"
+              "\tprivate var testAim: Vec3? = null\n"
+              "\tprivate var testFrame = 0L\n\n"
+              "\tprivate fun updateAim() {\n"
+              "\t\tval client = MC.instance\n"
+              "\t\tval player = client.player ?: return\n"
+              "\t\tval ready = MC.world === lastWorld && !client.isPaused && client.mouseHandler.isMouseGrabbed\n"
+              "\t\tif (aimTestTicks > 0) {\n"
+              "\t\t\tval point = testAim\n"
+              "\t\t\ttestFrame = if (ready && point != null) turnToward(player, point, testFrame) else 0L\n"
+              "\t\t\treturn\n"
+              "\t\t}\n"
+              "\t\tval point = aimTarget\n"
+              "\t\tlastAimFrame = if (ready && point != null && TConfig.enabled) turnToward(player, point, lastAimFrame) else 0L\n"
+              "\t}\n\n"
+              "\t/** Turns part of the way. Returns the time stamp to pass in on the next frame. */\n"
+              "\tprivate fun turnToward(player: LocalPlayer, point: Vec3, previous: Long): Long {\n"
+              "\t\tval now = System.nanoTime()\n"
+              "\t\tif (previous == 0L) return now\n"
+              "\t\t// DanClient AutoMithril scales the remaining angle by elapsed frame time.\n"
+              "\t\tval delta = aimDelta(player, point)\n"
+              "\t\tval seconds = ((now - previous) / 1_000_000_000f).coerceIn(0f, 0.1f)\n"
+              "\t\tval step = if (isAligned(delta, 0.1f)) 1f else (8f * seconds).coerceAtMost(1f)\n"
+              "\t\tplayer.turn(delta.x.toDouble() * step / 0.15, delta.y.toDouble() * step / 0.15)\n"
+              "\t\treturn now\n"
+              "\t}\n\n"
+              "\t@Subscribe\n"
+              "\tfun onAimTestTick(event: TickEvent) {\n"
+              "\t\tif (aimTestTicks > 0 && --aimTestTicks == 0) {\n"
+              "\t\t\ttestAim = null\n"
+              "\t\t\ttestFrame = 0L\n"
+              '\t\t\tsay("aim test finished")\n'
+              "\t\t}\n"
+              "\t}\n")
+          sub(miner, old_aim, new_aim)
+
+          sub(miner, '\t\t\tthenLiteral("off") {\n\t\t\t\tthenExecute {\n\t\t\t\t\tsetEnabled(false)\n\t\t\t\t\tsay("off")\n\t\t\t\t}\n\t\t\t}\n',
+              '\t\t\tthenLiteral("off") {\n\t\t\t\tthenExecute {\n\t\t\t\t\tsetEnabled(false)\n\t\t\t\t\tsay("off")\n\t\t\t\t}\n\t\t\t}\n'
+              '\t\t\tthenLiteral("aimtest") {\n'
+              "\t\t\t\tthenExecute {\n"
+              "\t\t\t\t\tval player = MC.player\n"
+              "\t\t\t\t\tif (TConfig.enabled || player == null) {\n"
+              '\t\t\t\t\t\tsay("turn the miner off first")\n'
+              "\t\t\t\t\t} else {\n"
+              "\t\t\t\t\t\t// A point 60 degrees to the right and 20 degrees down.\n"
+              "\t\t\t\t\t\tval yaw = Math.toRadians(player.yRot + 60.0)\n"
+              "\t\t\t\t\t\tval pitch = Math.toRadians(20.0)\n"
+              "\t\t\t\t\t\ttestAim = player.eyePosition.add(\n"
+              "\t\t\t\t\t\t\t-Math.sin(yaw) * Math.cos(pitch) * 10, -Math.sin(pitch) * 10, Math.cos(yaw) * Math.cos(pitch) * 10)\n"
+              "\t\t\t\t\t\ttestFrame = 0L\n"
+              "\t\t\t\t\t\taimTestTicks = 60\n"
+              '\t\t\t\t\t\tsay("aim test: your view should turn right and down within a second")\n'
+              "\t\t\t\t\t}\n"
+              "\t\t\t\t}\n"
+              "\t\t\t}\n")
+
+          # --- Miner: say why it is not turning towards a route point.
+          sub(miner, "\t\t\tval aim = aimPoint(goal)\n\t\t\taimTarget = aim\n",
+              "\t\t\tval aim = aimPoint(goal)\n\t\t\taimTarget = aim\n"
+              "\t\t\tif (aim == null && timer == aimStart) {\n"
+              "\t\t\t\tval distance = player.eyePosition.distanceTo(Vec3.atCenterOf(goal)).toInt()\n"
+              '\t\t\t\tsay("point ${index + 1} (${goal.x}, ${goal.y}, ${goal.z}) is not visible from here, $distance blocks away")\n'
+              "\t\t\t}\n")
+
+          # --- Miner: say once when there is nothing to mine in reach without a route.
+          sub(miner, "\t\t\tif (event.tickCount % 100 == 0) skipped.clear()\n\t\t\tmineNearby()\n",
+              "\t\t\tif (event.tickCount % 100 == 0) skipped.clear()\n"
+              "\t\t\tif (mineNearby()) idleSaid = false\n"
+              "\t\t\telse if (!idleSaid) {\n"
+              "\t\t\t\tidleSaid = true\n"
+              '\t\t\t\tsay("no terracotta in reach")\n'
+              "\t\t\t}\n")
+          sub(miner, "\tprivate var waitTicks = 0\n", "\tprivate var waitTicks = 0\n\tprivate var idleSaid = false\n")
+
+          # --- GUI: keep the panel's top edge on screen.
+          sub(gui, "private val top get() = height / 2 - 122", "private val top get() = maxOf(4, height / 2 - 122)")
+
+          # --- New files get license headers (REUSE / GPL).
+          header = "// SPDX-FileCopyrightText: 2026 GuriClient contributors\n//\n// SPDX-License-Identifier: GPL-3.0-or-later\n\n"
+          for f in [lowball, miner, refuel, gui, mixin]:
+              p = pathlib.Path(f)
+              p.write_text(header + p.read_text(encoding="utf-8"), encoding="utf-8")
+
+          # --- Translations sorted like upstream (jq -S --tab), so check-translation-ordering.sh passes.
+          t = pathlib.Path("translations/en_us.json")
+          data = json.loads(t.read_text(encoding="utf-8"))
+          t.write_text(json.dumps(data, indent="\t", sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          # --- Modification notice (GPL-3.0 section 5a).
+          for old in ["HUTAOCLIENT.md", "GURICLIENT.md"]:
+              pathlib.Path(old).unlink(missing_ok=True)
+          pathlib.Path("GURICLIENT.md").write_text(
+              "# GuriClient\n\n"
+              "Modified version of Firmament (https://github.com/FirmamentMC/Firmament), commit c1755d21.\n"
+              "Modified between 2026-12-24 and 2026-12-30.\n\n"
+              "Changes:\n"
+              "- Display name GuriClient in mod metadata and visible translation text (mod id stays firmament).\n"
+              "- /guri command with its own menu (GuriScreen); /guri also works like /firm.\n"
+              "- New: LowballHelper, TerracottaMiner, AutoRefuel, TerracottaServerMovePatch (mixin).\n"
+              "- Terracotta Miner, player warp, macro checking and auto refuel ported from DanClient (CC0).\n"
+              "- Replaced logo.png if icon.png is present in the build repository.\n\n"
+              "License: GPL-3.0-or-later (see LICENSE and LICENSES/).\n", encoding="utf-8")
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: myrepo
       - name: replace icon
@@ -1705,7 +1966,12 @@ jobs:
           ./gradlew unpackAllJars
           ./gradlew assemble
           rm -f build/libs/*sources*.jar build/libs/*-api.jar
-      - uses: actions/upload-artifact@v4
+      - name: test
+        # Upstream tests; a failure shows up as a warning but the jar is still uploaded.
+        continue-on-error: true
+        working-directory: src
+        run: ./gradlew test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: GuriClient-jar
           path: src/build/libs/*.jar
