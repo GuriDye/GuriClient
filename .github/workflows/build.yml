@@ -838,6 +838,7 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
+          		}
           		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
           		if (!MC.instance.mouseHandler.isMouseGrabbed) {
@@ -1317,6 +1318,9 @@ jobs:
               '''\tprivate var nearbyTicks = 0
           \tprivate var homeTicks = 0
 
+          \tprivate fun onHypixel() =
+          \t\tMC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true
+
           \t/** Another listed player within 5 blocks on every axis (10x10 area). NPCs are not listed. */
           \tprivate fun findNearbyPlayer(player: LocalPlayer) = MC.instance.level?.players()?.firstOrNull {
           \t\tit !== player && MC.instance.connection?.getPlayerInfo(it.uuid) != null &&
@@ -1327,7 +1331,7 @@ jobs:
 
           \t/** Called by TerracottaServerMovePatch when the server moves or turns us. */
           \tfun onServerMoved(kind: String) {
-          \t\tif (!TConfig.enabled || !TConfig.macroCheck || MC.world !== lastWorld) return
+          \t\tif (!TConfig.enabled || !TConfig.macroCheck || onHypixel() || MC.world !== lastWorld) return
           \t\t// Our own /warp, /is and etherwarps are expected.
           \t\tval expected = TConfig.followRoute && (phase == Phase.WARP || phase == Phase.ISLAND ||
           \t\t\t(phase == Phase.TRAVEL && warpUseTick != 0))
@@ -1349,12 +1353,14 @@ jobs:
           sub(miner, "\t\tif (!TConfig.enabled) return stop()\n",
               '''\t\t// Delayed /warp home after a macro check. Turning the miner on again cancels it.
           \t\tif (TConfig.enabled) homeTicks = 0
-          \t\telse if (homeTicks > 0 && --homeTicks == 0) MC.sendCommand("warp home")
+          \t\telse if (homeTicks > 0 && --homeTicks == 0 && !onHypixel()) MC.sendCommand("warp home")
           \t\tif (!TConfig.enabled) {
           \t\t\tnearbyTicks = 0
           \t\t\treturn stop()
           \t\t}
           ''')
+
+          sub(miner, 'if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {', "if (onHypixel()) {")
 
           sub(miner, "\t\tval player = MC.player ?: return release()\n",
               '''\t\tval player = MC.player ?: return release()
