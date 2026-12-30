@@ -2087,6 +2087,58 @@ jobs:
               "\t\t\telse say(\"point ${index + 1}: $reason, trying again\")\n"
               "\t\t}\n")
           PY
+      - name: etherwarp aim through snow layers
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+
+          # A ray for etherwarp aiming that passes through snow layers (Glacite Tunnels).
+          sub(miner, "\tprivate fun isLookingAtWarpTarget(player: LocalPlayer, goal: BlockPos): Boolean {\n",
+              "\t/**\n"
+              "\t * Like world.clip, but goes on through snow layers, which cover many blocks in the\n"
+              "\t * Glacite Tunnels and would otherwise count as a different block in the way.\n"
+              "\t */\n"
+              "\tprivate fun clipThroughSnow(start: Vec3, end: Vec3, player: LocalPlayer): BlockHitResult {\n"
+              "\t\tval world = MC.world!!\n"
+              "\t\tval direction = end.subtract(start).normalize()\n"
+              "\t\tvar from = start\n"
+              "\t\tvar hit = world.clip(ClipContext(from, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))\n"
+              "\t\trepeat(4) {\n"
+              "\t\t\tif (hit.type != HitResult.Type.BLOCK) return hit\n"
+              "\t\t\tif (!world.getBlockState(hit.blockPos).`is`(net.minecraft.world.level.block.Blocks.SNOW)) return hit\n"
+              "\t\t\t// Step just past this snow layer block and look again.\n"
+              "\t\t\tval exit = net.minecraft.world.phys.AABB(hit.blockPos).clip(end, hit.location).orElse(hit.location)\n"
+              "\t\t\tfrom = exit.add(direction.scale(0.01))\n"
+              "\t\t\tif (from.distanceToSqr(start) >= end.distanceToSqr(start)) return hit\n"
+              "\t\t\thit = world.clip(ClipContext(from, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))\n"
+              "\t\t}\n"
+              "\t\treturn hit\n"
+              "\t}\n\n"
+              "\tprivate fun isLookingAtWarpTarget(player: LocalPlayer, goal: BlockPos): Boolean {\n")
+
+          # Use it where etherwarp targets are checked (not for mining, where snow really is in the way).
+          sub(miner,
+              "\t\tval end = eye.add(player.lookAngle.scale(62.0))\n"
+              "\t\tval hit = world.clip(ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))\n",
+              "\t\tval end = eye.add(player.lookAngle.scale(62.0))\n"
+              "\t\tval hit = clipThroughSnow(eye, end, player)\n")
+          sub(miner,
+              "\t\t\t\tval end = eye.add(point.subtract(eye).scale(1.02))\n"
+              "\t\t\t\tval hit = world.clip(ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))\n"
+              "\t\t\t\thit.type == HitResult.Type.BLOCK && hit.blockPos == pos && eye.distanceTo(hit.location) <= range\n",
+              "\t\t\t\tval end = eye.add(point.subtract(eye).scale(1.02))\n"
+              "\t\t\t\tval hit = clipThroughSnow(eye, end, player)\n"
+              "\t\t\t\thit.type == HitResult.Type.BLOCK && hit.blockPos == pos && eye.distanceTo(hit.location) <= range\n")
+          PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: myrepo
