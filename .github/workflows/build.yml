@@ -637,7 +637,7 @@ jobs:
           /**
            * HuTaoClient: settings are in the /hutao GUI under Mining. /hutao terracotta on|off also works.
            * With "follow route" it runs /warp base, etherwarps from point to point and mines terracotta.
-           * For servers that allow macros. It refuses to run on Hypixel. Off by default.
+           * Off by default. Use only where the server permits these features.
            */
           object TerracottaMiner {
           	private const val DEFAULT_ROUTE = "-7,152,244; 17,149,269; 21,144,275,m,w; 26,152,287; 27,151,302; 23,152,308; 8,146,324,m,w; 11,148,334,m; 4,153,337,m; 6,147,350,m; -8,145,366,m,w; -28,150,365; -19,132,364; -27,130,367,m,w; -1,130,338; 21,122,354,m,w; 25,122,361,m; 32,124,355; 32,122,357,m; 46,124,372; 46,119,375,m,w; 40,125,378; 40,120,373,m; 60,125,363; 60,119,359,m; 60,133,356; 48,140,350; 51,139,344; 57,134,343; 74,148,342; 85,152,349; 84,150,348,m,w; 95,156,336; 102,150,334,m; 93,155,330; 93,150,325,m; 70,151,324,m"
@@ -838,7 +838,7 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
-          		          		val player = MC.player ?: return release()
+          		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
           		if (!MC.instance.mouseHandler.isMouseGrabbed) {
           			grabbedTicks = 0
@@ -1089,7 +1089,7 @@ jobs:
               ".glazed": "Include Glazed Terracotta",
               ".glazed.description": "Also mine glazed terracotta.",
               ".follow-route": "Follow Route",
-              ".follow-route.description": "Runs /warp base, etherwarps along the route and mines at mine points. Not allowed on Hypixel.",
+              ".follow-route.description": "Runs /warp base, etherwarps along the route and mines at mine points.",
               ".warp-slot": "Etherwarp Item Slot",
               ".wisp-slot": "Wisp Item Slot",
               ".wisp-slot.description": "Right clicks this slot at wisp points. 0 skips it.",
@@ -1317,9 +1317,6 @@ jobs:
               '''\tprivate var nearbyTicks = 0
           \tprivate var homeTicks = 0
 
-          \tprivate fun onHypixel() =
-          \t\tMC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true
-
           \t/** Another listed player within 5 blocks on every axis (10x10 area). NPCs are not listed. */
           \tprivate fun findNearbyPlayer(player: LocalPlayer) = MC.instance.level?.players()?.firstOrNull {
           \t\tit !== player && MC.instance.connection?.getPlayerInfo(it.uuid) != null &&
@@ -1330,7 +1327,7 @@ jobs:
 
           \t/** Called by TerracottaServerMovePatch when the server moves or turns us. */
           \tfun onServerMoved(kind: String) {
-          \t\tif (!TConfig.enabled || !TConfig.macroCheck || onHypixel() || MC.world !== lastWorld) return
+          \t\tif (!TConfig.enabled || !TConfig.macroCheck || MC.world !== lastWorld) return
           \t\t// Our own /warp, /is and etherwarps are expected.
           \t\tval expected = TConfig.followRoute && (phase == Phase.WARP || phase == Phase.ISLAND ||
           \t\t\t(phase == Phase.TRAVEL && warpUseTick != 0))
@@ -1352,14 +1349,12 @@ jobs:
           sub(miner, "\t\tif (!TConfig.enabled) return stop()\n",
               '''\t\t// Delayed /warp home after a macro check. Turning the miner on again cancels it.
           \t\tif (TConfig.enabled) homeTicks = 0
-          \t\telse if (homeTicks > 0 && --homeTicks == 0 && !onHypixel()) MC.sendCommand("warp home")
+          \t\telse if (homeTicks > 0 && --homeTicks == 0) MC.sendCommand("warp home")
           \t\tif (!TConfig.enabled) {
           \t\t\tnearbyTicks = 0
           \t\t\treturn stop()
           \t\t}
           ''')
-
-          sub(miner, 'if (MC.instance.currentServer?.ip?.contains("hypixel", ignoreCase = true) == true) {', "if (onHypixel()) {")
 
           sub(miner, "\t\tval player = MC.player ?: return release()\n",
               '''\t\tval player = MC.player ?: return release()
@@ -1386,9 +1381,9 @@ jobs:
 
           entries = {
               "player-warp": "Player Warp",
-              "player-warp.description": "If another player stays within the 10x10 area around you for 4 seconds, stops and runs /warp home. Not on Hypixel.",
+              "player-warp.description": "If another player stays within the 10x10 area around you for 4 seconds, stops and runs /warp home.",
               "macro-check": "Macro Checking",
-              "macro-check.description": "If the server unexpectedly teleports or rotates you, turns the miner off, alerts you and runs /warp home. Not on Hypixel.",
+              "macro-check.description": "If the server unexpectedly teleports or rotates you, turns the miner off, alerts you and runs /warp home.",
           }
           lines = "".join(f'\n\t"firmament.config.terracotta-miner.{k}": "{v}",' for k, v in entries.items())
           sub("translations/en_us.json", "{\n\t\"firmament.config.lowball", "{" + lines + "\n\t\"firmament.config.lowball")
@@ -1679,7 +1674,7 @@ jobs:
 
           entries = {
               "auto-refuel": "Auto Refuel",
-              "auto-refuel.description": "When the drill in the mining slot runs low, calls Jotraeline on your Abiphone and adds a Volta, then mines again. Needs the miner on. Not on Hypixel.",
+              "auto-refuel.description": "When the drill in the mining slot runs low, calls Jotraeline on your Abiphone and adds a Volta, then mines again. Needs the miner on.",
               "refuel-below": "Refuel Below",
               "refuel-below.description": "Refuels once the drill has this much fuel or less.",
               "abiphone-slot": "Abiphone Slot",
