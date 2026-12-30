@@ -1948,6 +1948,145 @@ jobs:
               "- Replaced logo.png if icon.png is present in the build repository.\n\n"
               "License: GPL-3.0-or-later (see LICENSE and LICENSES/).\n", encoding="utf-8")
           PY
+      - name: robust etherwarp aim and failure reasons
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+
+          # State for choosing where on the next point to aim.
+          sub(miner, "\tprivate var idleSaid = false\n",
+              "\tprivate var idleSaid = false\n"
+              "\tprivate var warpAimKey: BlockPos? = null\n"
+              "\tprivate var warpCandidates = listOf<Vec3>()\n"
+              "\tprivate var warpCandidate = 0\n"
+              "\tprivate var everAligned = false\n"
+              "\tprivate var crosshairMissed = false\n"
+              "\tprivate var missAligned = 0\n"
+              "\tprivate var usePos: Vec3? = null\n")
+
+          sub(miner, "\tprivate fun startTravel() {\n\t\trelease()\n\t\tphase = Phase.TRAVEL\n\t\ttimer = 0\n\t\ttries = 0\n\t\twarpUseTick = 0\n\t}\n",
+              "\tprivate fun startTravel() {\n\t\trelease()\n\t\tphase = Phase.TRAVEL\n\t\ttimer = 0\n\t\ttries = 0\n\t\twarpUseTick = 0\n\t\tresetWarpAim()\n\t}\n\n"
+              "\tprivate fun resetWarpAim() {\n"
+              "\t\twarpAimKey = null\n"
+              "\t\twarpCandidates = listOf()\n"
+              "\t\twarpCandidate = 0\n"
+              "\t\teverAligned = false\n"
+              "\t\tcrosshairMissed = false\n"
+              "\t\tmissAligned = 0\n"
+              "\t\tusePos = null\n"
+              "\t}\n\n"
+              "\t/** The current spot to aim at on the next point, or null while it is not visible. */\n"
+              "\tprivate fun warpAim(goal: BlockPos): Vec3? {\n"
+              "\t\tif (warpAimKey != goal || warpCandidates.isEmpty()) {\n"
+              "\t\t\twarpAimKey = goal\n"
+              "\t\t\twarpCandidates = aimCandidates(goal)\n"
+              "\t\t\twarpCandidate = 0\n"
+              "\t\t}\n"
+              "\t\tif (warpCandidates.isEmpty()) {\n"
+              "\t\t\twarpAimKey = null\n"
+              "\t\t\treturn null\n"
+              "\t\t}\n"
+              "\t\treturn warpCandidates[warpCandidate % warpCandidates.size]\n"
+              "\t}\n\n"
+              "\t/**\n"
+              "\t * Visible spots on the block, best first. A spot surrounded by other visible spots is still\n"
+              "\t * hit when the aim is slightly off, unlike one at the edge of what can be seen.\n"
+              "\t */\n"
+              "\tprivate fun aimCandidates(pos: BlockPos, range: Double = 61.0): List<Vec3> {\n"
+              "\t\tval player = MC.player ?: return listOf()\n"
+              "\t\tval world = MC.world ?: return listOf()\n"
+              "\t\tval eye = player.eyePosition\n"
+              "\t\tif (eye.distanceTo(Vec3.atCenterOf(pos)) > range + 1) return listOf()\n"
+              "\t\tval steps = doubleArrayOf(0.1, 0.3, 0.5, 0.7, 0.9)\n"
+              "\t\tval scored = mutableListOf<Pair<Vec3, Int>>()\n"
+              "\t\tfor (face in net.minecraft.core.Direction.values()) {\n"
+              "\t\t\tval points = Array(5) { i -> Array(5) { j ->\n"
+              "\t\t\t\tval a = steps[i]\n"
+              "\t\t\t\tval b = steps[j]\n"
+              "\t\t\t\tval side = if (face.stepX + face.stepY + face.stepZ > 0) 0.999 else 0.001\n"
+              "\t\t\t\twhen (face.axis) {\n"
+              "\t\t\t\t\tnet.minecraft.core.Direction.Axis.X -> Vec3(pos.x + side, pos.y + a, pos.z + b)\n"
+              "\t\t\t\t\tnet.minecraft.core.Direction.Axis.Y -> Vec3(pos.x + a, pos.y + side, pos.z + b)\n"
+              "\t\t\t\t\telse -> Vec3(pos.x + a, pos.y + b, pos.z + side)\n"
+              "\t\t\t\t}\n"
+              "\t\t\t} }\n"
+              "\t\t\tval visible = Array(5) { i -> BooleanArray(5) { j ->\n"
+              "\t\t\t\tval point = points[i][j]\n"
+              "\t\t\t\tval end = eye.add(point.subtract(eye).scale(1.02))\n"
+              "\t\t\t\tval hit = world.clip(ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))\n"
+              "\t\t\t\thit.type == HitResult.Type.BLOCK && hit.blockPos == pos && eye.distanceTo(hit.location) <= range\n"
+              "\t\t\t} }\n"
+              "\t\t\tfor (i in 0 until 5) for (j in 0 until 5) {\n"
+              "\t\t\t\tif (!visible[i][j]) continue\n"
+              "\t\t\t\tvar score = 0\n"
+              "\t\t\t\tfor (di in -1..1) for (dj in -1..1) {\n"
+              "\t\t\t\t\tif (visible.getOrNull(i + di)?.getOrNull(j + dj) == true) score++\n"
+              "\t\t\t\t}\n"
+              "\t\t\t\tscored.add(points[i][j] to score)\n"
+              "\t\t\t}\n"
+              "\t\t}\n"
+              "\t\treturn scored.sortedByDescending { it.second }.map { it.first }\n"
+              "\t}\n")
+
+          # Aim at the best spot; if the crosshair still hits a neighbour, move on to the next spot.
+          sub(miner, "\t\t\tval aim = aimPoint(goal)\n\t\t\taimTarget = aim\n",
+              "\t\t\tval aim = warpAim(goal)\n\t\t\taimTarget = aim\n")
+          sub(miner,
+              "\t\t\tval gameMode = MC.instance.gameMode\n"
+              "\t\t\tif (aim != null && gameMode != null && isAligned(aimDelta(player, aim), 0.2f) &&\n"
+              "\t\t\t\tisLookingAtWarpTarget(player, goal)\n"
+              "\t\t\t) {\n"
+              "\t\t\t\tgameMode.useItem(player, InteractionHand.MAIN_HAND)\n",
+              "\t\t\tval gameMode = MC.instance.gameMode\n"
+              "\t\t\tval aligned = aim != null && isAligned(aimDelta(player, aim), 0.2f)\n"
+              "\t\t\tif (aligned) everAligned = true\n"
+              "\t\t\tval looking = aligned && isLookingAtWarpTarget(player, goal)\n"
+              "\t\t\tif (aligned && !looking && ++missAligned >= 4) {\n"
+              "\t\t\t\tmissAligned = 0\n"
+              "\t\t\t\tcrosshairMissed = true\n"
+              "\t\t\t\twarpCandidate++\n"
+              "\t\t\t}\n"
+              "\t\t\tif (looking && gameMode != null) {\n"
+              "\t\t\t\tusePos = player.position()\n"
+              "\t\t\t\tgameMode.useItem(player, InteractionHand.MAIN_HAND)\n")
+
+          # Say why a try failed.
+          sub(miner,
+              "\t\tif (timedOut) {\n"
+              "\t\t\trelease()\n"
+              "\t\t\ttimer = 0\n"
+              "\t\t\twarpUseTick = 0\n"
+              "\t\t\tif (++tries >= 3) disable(\"could not reach point ${index + 1} (${goal.x}, ${goal.y}, ${goal.z})\")\n"
+              "\t\t}\n",
+              "\t\tif (timedOut) {\n"
+              "\t\t\tval from = usePos\n"
+              "\t\t\tval reason = when {\n"
+              "\t\t\t\twarpUseTick != 0 && from != null && player.position().distanceTo(from) > 1.5 ->\n"
+              "\t\t\t\t\t\"warped, but landed next to the point instead of on it\"\n"
+              "\t\t\t\twarpUseTick != 0 ->\n"
+              "\t\t\t\t\t\"used the item in slot ${TConfig.warpSlot} but did not move (check sneak, mana and 2 free blocks above the point)\"\n"
+              "\t\t\t\tcrosshairMissed -> \"the crosshair kept hitting a block next to the point\"\n"
+              "\t\t\t\teverAligned -> \"aimed, but the point was not in the crosshair\"\n"
+              "\t\t\t\twarpCandidates.isNotEmpty() -> \"could not turn to the point in time\"\n"
+              "\t\t\t\telse -> \"the point is not visible\"\n"
+              "\t\t\t}\n"
+              "\t\t\trelease()\n"
+              "\t\t\ttimer = 0\n"
+              "\t\t\twarpUseTick = 0\n"
+              "\t\t\tresetWarpAim()\n"
+              "\t\t\tif (++tries >= 3) disable(\"could not reach point ${index + 1} (${goal.x}, ${goal.y}, ${goal.z}): $reason\")\n"
+              "\t\t\telse say(\"point ${index + 1}: $reason, trying again\")\n"
+              "\t\t}\n")
+          PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: myrepo
