@@ -838,8 +838,7 @@ jobs:
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		if (!TConfig.enabled) return stop()
-          		}
-          		val player = MC.player ?: return release()
+          		          		val player = MC.player ?: return release()
           		// Pause while any menu or chat is open.
           		if (!MC.instance.mouseHandler.isMouseGrabbed) {
           			grabbedTicks = 0
@@ -1396,6 +1395,302 @@ jobs:
 
           sub("GURICLIENT.md" if pathlib.Path("GURICLIENT.md").exists() else "HUTAOCLIENT.md",
               "terracotta miner.\n", "terracotta miner, player warp and macro checking (ported from DanClient, CC0).\n")
+          PY
+      - name: add auto refuel
+        working-directory: src
+        run: |
+          cat > src/main/kotlin/features/world/AutoRefuel.kt <<'KOTLIN'
+          package moe.nea.firmament.features.world
+
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+          import net.minecraft.core.component.DataComponents
+          import net.minecraft.world.InteractionHand
+          import net.minecraft.world.entity.player.Inventory
+          import net.minecraft.world.inventory.AbstractContainerMenu
+          import net.minecraft.world.inventory.ContainerInput
+          import net.minecraft.world.inventory.Slot
+          import net.minecraft.world.item.ItemStack
+          import net.minecraft.world.item.Items
+          import moe.nea.firmament.util.MC
+          import moe.nea.firmament.util.unformattedString
+
+          /**
+           * GuriClient: refuels the drill with a Volta by calling Jotraeline on the Abiphone.
+           * Ported from DanClient (CC0). TerracottaMiner starts and ticks it.
+           */
+          object AutoRefuel {
+          	private const val CLICK_DELAY = 6
+          	private val fuelLore = "Fuel:\\s*([\\d,]+)\\s*/".toRegex()
+
+          	private enum class State {
+          		IDLE, OPEN_PHONE, CALL_CONTACT, WAIT_ANVIL, PUT_DRILL, PUT_FUEL, PRESS_HOPPER, TAKE_DRILL, FINISH, RESTART
+          	}
+
+          	private var state = State.IDLE
+          	private var ticksLeft = 0
+          	private var delay = 0
+          	private var startFuel = 0
+          	private var drillIndex = 0
+          	private var phoneIndex = 0
+
+          	val isRunning get() = state != State.IDLE
+
+          	/** Fuel left in the drill, or -1 if the item has no fuel. */
+          	fun fuelOf(stack: ItemStack): Int {
+          		if (stack.isEmpty) return -1
+          		val tag = stack.get(DataComponents.CUSTOM_DATA)?.copyTag()
+          		if (tag != null) {
+          			val direct = tag.getInt("drill_fuel")
+          			if (direct.isPresent) return direct.get()
+          			val extra = tag.getCompound("ExtraAttributes")
+          			if (extra.isPresent) {
+          				val nested = extra.get().getInt("drill_fuel")
+          				if (nested.isPresent) return nested.get()
+          			}
+          		}
+          		for (line in stack.get(DataComponents.LORE)?.lines ?: return -1) {
+          			val match = fuelLore.find(line.unformattedString) ?: continue
+          			return match.groupValues[1].replace(",", "").toIntOrNull() ?: -1
+          		}
+          		return -1
+          	}
+
+          	/** drill and phone are inventory indexes, 0 to 8. */
+          	fun start(fuel: Int, drill: Int, phone: Int) {
+          		startFuel = fuel
+          		drillIndex = drill
+          		phoneIndex = phone
+          		go(State.OPEN_PHONE, 200)
+          	}
+
+          	fun cancel() {
+          		if (!isRunning) return
+          		state = State.IDLE
+          		closeMenu()
+          	}
+
+          	fun tick(onDone: (Int) -> Unit, onFail: (String) -> Unit) {
+          		if (!isRunning) return
+          		val player = MC.player ?: return
+          		val gameMode = MC.interactionManager ?: return
+
+          		fun fail(reason: String) {
+          			cancel()
+          			onFail(reason)
+          		}
+
+          		if (--ticksLeft <= 0) {
+          			return fail(
+          				when (state) {
+          					State.CALL_CONTACT -> "the Abiphone menu did not open"
+          					State.WAIT_ANVIL -> "the Drill Anvil did not open"
+          					State.PRESS_HOPPER -> "could not find the hopper button"
+          					State.TAKE_DRILL -> "the refueled drill did not appear in the Drill Anvil"
+          					State.FINISH -> "the refueled drill never showed up in your inventory"
+          					else -> "timed out at step $state"
+          				})
+          		}
+          		if (delay > 0) {
+          			delay--
+          			return
+          		}
+
+          		val inventory = player.inventory
+          		val screen = MC.screen
+          		val menu = (screen as? AbstractContainerScreen<*>)?.menu
+          		val title = screen?.title?.unformattedString ?: ""
+
+          		fun click(target: AbstractContainerMenu, slot: Slot, button: Int, input: ContainerInput) {
+          			gameMode.handleContainerInput(target.containerId, slot.index, button, input, player)
+          		}
+
+          		when (state) {
+          			State.IDLE -> {}
+
+          			State.OPEN_PHONE -> {
+          				if ((0 until 36).none { named(inventory.getItem(it), "Volta") })
+          					return fail("no Volta in your inventory")
+          				if (!named(inventory.getItem(phoneIndex), "Abiphone"))
+          					return fail("no Abiphone in the Abiphone Slot (${phoneIndex + 1})")
+          				if (screen != null) player.closeContainer()
+          				inventory.selectedSlot = phoneIndex
+          				gameMode.useItem(player, InteractionHand.MAIN_HAND)
+          				go(State.CALL_CONTACT, 200)
+          			}
+
+          			State.CALL_CONTACT -> {
+          				if (menu == null || "Abiphone" !in title) return
+          				val contact = findInMenu(menu, "Jotraeline", false)
+          					?: return fail("no Jotraeline in your contacts")
+          				click(menu, contact, 0, ContainerInput.PICKUP)
+          				go(State.WAIT_ANVIL, 400)
+          			}
+
+          			State.WAIT_ANVIL -> if (menu != null && "Drill Anvil" in title) go(State.PUT_DRILL, 200)
+
+          			State.PUT_DRILL -> {
+          				val drill = menu?.let { findInventorySlot(it, drillIndex) }
+          				if (menu == null || drill == null || !drill.hasItem())
+          					return fail("could not find the drill in the Drill Anvil")
+          				click(menu, drill, 0, ContainerInput.QUICK_MOVE)
+          				go(State.PUT_FUEL, 200)
+          			}
+
+          			State.PUT_FUEL -> {
+          				val fuel = menu?.let { findInMenu(it, "Volta", true) }
+          				if (menu == null || fuel == null) return fail("could not find the Volta in the Drill Anvil")
+          				click(menu, fuel, 0, ContainerInput.QUICK_MOVE)
+          				go(State.PRESS_HOPPER, 200)
+          			}
+
+          			State.PRESS_HOPPER -> {
+          				if (menu == null) return
+          				val button = menu.slots.firstOrNull { it.container !is Inventory && it.item.item == Items.HOPPER }
+          					?: return
+          				click(menu, button, 0, ContainerInput.PICKUP)
+          				go(State.TAKE_DRILL, 200)
+          			}
+
+          			State.TAKE_DRILL -> {
+          				if (menu == null) return
+          				val result = menu.slots.firstOrNull { it.container !is Inventory && fuelOf(it.item) > startFuel }
+          					?: return
+          				// Swaps the result straight into the drill's hotbar slot.
+          				click(menu, result, drillIndex, ContainerInput.SWAP)
+          				go(State.FINISH, 200)
+          			}
+
+          			State.FINISH -> {
+          				if (screen != null) player.closeContainer()
+          				// The drill's own slot first, so another fuller drill is not picked up by mistake.
+          				val found = (listOf(drillIndex) + (0 until 36))
+          					.firstOrNull { fuelOf(inventory.getItem(it)) > startFuel } ?: return
+          				if (found != drillIndex) {
+          					val own = player.inventoryMenu
+          					findInventorySlot(own, found)?.let { click(own, it, drillIndex, ContainerInput.SWAP) }
+          					delay = CLICK_DELAY
+          					return
+          				}
+          				inventory.selectedSlot = drillIndex
+          				go(State.RESTART, 240)
+          				delay = 40
+          			}
+
+          			State.RESTART -> {
+          				state = State.IDLE
+          				onDone(fuelOf(inventory.getItem(drillIndex)))
+          			}
+          		}
+          	}
+
+          	private fun go(next: State, timeout: Int) {
+          		state = next
+          		ticksLeft = timeout
+          		delay = CLICK_DELAY
+          	}
+
+          	private fun closeMenu() {
+          		if (MC.screen is AbstractContainerScreen<*>) MC.player?.closeContainer()
+          	}
+
+          	private fun named(stack: ItemStack, name: String) = !stack.isEmpty && name in stack.hoverName.unformattedString
+
+          	private fun findInMenu(menu: AbstractContainerMenu, name: String, playerSide: Boolean): Slot? =
+          		menu.slots.firstOrNull { (it.container is Inventory) == playerSide && named(it.item, name) }
+
+          	private fun findInventorySlot(menu: AbstractContainerMenu, index: Int): Slot? =
+          		menu.slots.firstOrNull { it.container is Inventory && it.containerSlot == index }
+          }
+          KOTLIN
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+
+          sub(miner, 'var macroCheck by toggle("macro-check") { false }\n',
+              'var macroCheck by toggle("macro-check") { false }\n'
+              '\t\tvar autoRefuel by toggle("auto-refuel") { false }\n'
+              '\t\tvar refuelBelow by integer("refuel-below", 100, 10000) { 1000 }\n'
+              '\t\tvar abiphoneSlot by integer("abiphone-slot", 1, 9) { 3 }\n')
+
+          # Turning the miner off for any reason also cancels a refuel.
+          sub(miner, "private fun stop() {\n\t\trelease()\n",
+              "private fun stop() {\n\t\tAutoRefuel.cancel()\n\t\trelease()\n")
+
+          # Refuelling opens menus, so it has to run before the menu pause.
+          sub(miner, "\t\t// Pause while any menu or chat is open.\n",
+              '''\t\tif (AutoRefuel.isRunning) {
+          \t\t\tif (!TConfig.autoRefuel) return disable("off (Auto Refuel was turned off while refueling)")
+          \t\t\tif (!MC.instance.mouseHandler.isMouseGrabbed) grabbedTicks = 0
+          \t\t\telse if (playerTookOver()) return disable("off (you moved or looked around)")
+          \t\t\tAutoRefuel.tick(
+          \t\t\t\tonDone = { fuel ->
+          \t\t\t\t\tsay("drill refueled ($fuel fuel), mining again")
+          \t\t\t\t\ttimer = 0
+          \t\t\t\t},
+          \t\t\t\tonFail = { reason ->
+          \t\t\t\t\tdisable("Auto Refuel failed: $reason. Miner turned off.")
+          \t\t\t\t\tMC.instance.soundManager.play(
+          \t\t\t\t\t\tnet.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
+          \t\t\t\t\t\t\tnet.minecraft.sounds.SoundEvents.ANVIL_LAND, 1f))
+          \t\t\t\t})
+          \t\t\treturn
+          \t\t}
+          \t\t// Pause while any menu or chat is open.
+          ''')
+
+          # Start only between etherwarps and warps, so nothing is interrupted halfway.
+          sub(miner, '\t\tif (playerTookOver()) return disable("off (you moved or looked around)")\n\n\t\tif (!TConfig.followRoute) {',
+              '''\t\tif (playerTookOver()) return disable("off (you moved or looked around)")
+
+          \t\tif (TConfig.autoRefuel && (!TConfig.followRoute || phase == Phase.IDLE || phase == Phase.MINE)) {
+          \t\t\tval fuel = AutoRefuel.fuelOf(player.inventory.getItem(TConfig.slot - 1))
+          \t\t\tif (fuel >= 0 && fuel <= TConfig.refuelBelow) {
+          \t\t\t\trelease()
+          \t\t\t\ttarget = null
+          \t\t\t\tsay("drill fuel low ($fuel), refueling")
+          \t\t\t\tAutoRefuel.start(fuel, TConfig.slot - 1, TConfig.abiphoneSlot - 1)
+          \t\t\t\treturn
+          \t\t\t}
+          \t\t}
+
+          \t\tif (!TConfig.followRoute) {''')
+
+          gui = "src/main/kotlin/gui/GuriScreen.kt"
+          sub(gui, 'listOf("Mining", "Items")', 'listOf("Mining", "Items", "Refuel")')
+          sub(gui, ") else listOf(\n", ") else if (tab == 1) listOf(\n")
+          sub(gui, "lowball.enabled = !lowball.enabled },\n\t)\n",
+              "lowball.enabled = !lowball.enabled },\n"
+              "\t) else listOf(\n"
+              '\t\tRow("Auto Refuel", { flag(miner.autoRefuel) }) { miner.autoRefuel = !miner.autoRefuel },\n'
+              '\t\tRow("Refuel Below", { "${miner.refuelBelow}" }) {\n'
+              "\t\t\tminer.refuelBelow = refuelSteps.firstOrNull { it > miner.refuelBelow } ?: refuelSteps.first()\n"
+              "\t\t},\n"
+              '\t\tRow("Abiphone Slot", { "${miner.abiphoneSlot}" }) { miner.abiphoneSlot = miner.abiphoneSlot % 9 + 1 },\n'
+              "\t)\n")
+          sub(gui, "\tprivate fun flag(value: Boolean)",
+              "\tprivate val refuelSteps = listOf(100, 500, 1000, 2000, 3000, 5000, 10000)\n\n\tprivate fun flag(value: Boolean)")
+
+          entries = {
+              "auto-refuel": "Auto Refuel",
+              "auto-refuel.description": "When the drill in the mining slot runs low, calls Jotraeline on your Abiphone and adds a Volta, then mines again. Needs the miner on. Not on Hypixel.",
+              "refuel-below": "Refuel Below",
+              "refuel-below.description": "Refuels once the drill has this much fuel or less.",
+              "abiphone-slot": "Abiphone Slot",
+              "abiphone-slot.description": "Hotbar slot (1-9) with your Abiphone.",
+          }
+          lines = "".join(f'\n\t"firmament.config.terracotta-miner.{k}": "{v}",' for k, v in entries.items())
+          p = pathlib.Path("translations/en_us.json")
+          p.write_text(p.read_text(encoding="utf-8").replace("{", "{" + lines, 1), encoding="utf-8")
+
+          note = next(n for n in ["GURICLIENT.md", "HUTAOCLIENT.md"] if pathlib.Path(n).exists())
+          sub(note, "ported from DanClient, CC0).\n", "ported from DanClient, CC0), auto refuel (ported from DanClient, CC0).\n")
           PY
       - uses: actions/checkout@v4
         with:
