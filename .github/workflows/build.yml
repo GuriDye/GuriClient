@@ -2139,6 +2139,123 @@ jobs:
               "\t\t\t\tval hit = clipThroughSnow(eye, end, player)\n"
               "\t\t\t\thit.type == HitResult.Type.BLOCK && hit.blockPos == pos && eye.distanceTo(hit.location) <= range\n")
           PY
+      - name: player warp ignores warp crowd and changes server
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"expected once in {path}: {old}"
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          miner = "src/main/kotlin/features/world/TerracottaMiner.kt"
+
+          # State: players at the warp spot, and the server we left.
+          sub(miner,
+              "\t/** Another listed player within 5 blocks on every axis (10x10 area). NPCs are not listed. */\n"
+              "\tprivate fun findNearbyPlayer(player: LocalPlayer) = MC.instance.level?.players()?.firstOrNull {\n"
+              "\t\tit !== player && MC.instance.connection?.getPlayerInfo(it.uuid) != null &&\n"
+              "\t\t\tkotlin.math.abs(it.x - player.x) <= 5 &&\n"
+              "\t\t\tkotlin.math.abs(it.y - player.y) <= 5 &&\n"
+              "\t\t\tkotlin.math.abs(it.z - player.z) <= 5\n"
+              "\t}\n",
+              "\t/** Players already near us while /warp base or /is lands. Ignored until they have left the area once. */\n"
+              "\tprivate val warpCrowd = mutableSetOf<java.util.UUID>()\n"
+              "\t/** The server Player Warp left, to check that the new one is a different one. */\n"
+              "\tprivate var swapFromServer: String? = null\n"
+              "\tprivate var swapTries = 0\n"
+              "\tprivate val swapTimes = ArrayDeque<Long>()\n\n"
+              "\t/** Other listed players within 5 blocks on every axis (10x10 area). NPCs are not listed. */\n"
+              "\tprivate fun nearbyPlayers(player: LocalPlayer) = MC.instance.level?.players()?.filter {\n"
+              "\t\tit !== player && MC.instance.connection?.getPlayerInfo(it.uuid) != null &&\n"
+              "\t\t\tkotlin.math.abs(it.x - player.x) <= 5 &&\n"
+              "\t\t\tkotlin.math.abs(it.y - player.y) <= 5 &&\n"
+              "\t\t\tkotlin.math.abs(it.z - player.z) <= 5\n"
+              "\t} ?: listOf()\n\n"
+              "\t/**\n"
+              "\t * Player Warp: /is and then /warp base, which usually lands on another server, and the route\n"
+              "\t * starts again. Without Follow Route there is no way back to the same spot, so it stops instead.\n"
+              "\t */\n"
+              "\tprivate fun changeServer(name: String) {\n"
+              "\t\tval now = System.currentTimeMillis()\n"
+              "\t\twhile (swapTimes.isNotEmpty() && now - swapTimes.first() > 600_000) swapTimes.removeFirst()\n"
+              "\t\tif (!TConfig.followRoute || swapTimes.size >= 5) {\n"
+              "\t\t\tval why = if (TConfig.followRoute) \"5 server changes in 10 minutes\" else \"Follow Route is off\"\n"
+              "\t\t\tdisable(\"off ($name stayed nearby, $why), running /warp home\")\n"
+              "\t\t\tMC.sendCommand(\"warp home\")\n"
+              "\t\t\treturn\n"
+              "\t\t}\n"
+              "\t\tswapTimes.addLast(now)\n"
+              "\t\trelease()\n"
+              "\t\ttarget = null\n"
+              "\t\tskipped.clear()\n"
+              "\t\twaitTicks = 0\n"
+              "\t\tswapFromServer = moe.nea.firmament.util.SBData.locraw?.server\n"
+              "\t\tswapTries = 0\n"
+              "\t\tsay(\"$name stayed nearby, changing server\")\n"
+              "\t\tsendWarp(Phase.ISLAND, \"is\")\n"
+              "\t}\n")
+
+          # Check players: not while warping or refueling, and not the ones already at the warp spot.
+          sub(miner,
+              "\t\tval other = if (TConfig.playerWarp) findNearbyPlayer(player) else null\n"
+              "\t\tif (other == null) nearbyTicks = 0\n"
+              "\t\telse if (++nearbyTicks >= 80) {\n"
+              "\t\t\tnearbyTicks = 0\n"
+              "\t\t\tdisable(\"off (${other.name.string} stayed nearby), running /warp home\")\n"
+              "\t\t\tMC.sendCommand(\"warp home\")\n"
+              "\t\t\treturn\n"
+              "\t\t}\n",
+              "\t\tval nearby = if (TConfig.playerWarp) nearbyPlayers(player) else listOf()\n"
+              "\t\tval warping = phase == Phase.WARP || phase == Phase.ISLAND\n"
+              "\t\tif (warping) warpCrowd.addAll(nearby.map { it.uuid })\n"
+              "\t\telse warpCrowd.retainAll(nearby.map { it.uuid }.toSet())\n"
+              "\t\t// A server change in the middle of a refuel could leave the drill in the Drill Anvil.\n"
+              "\t\tval other = if (warping || AutoRefuel.isRunning) null else nearby.firstOrNull { it.uuid !in warpCrowd }\n"
+              "\t\tif (other == null) nearbyTicks = 0\n"
+              "\t\telse if (++nearbyTicks >= 80) {\n"
+              "\t\t\tnearbyTicks = 0\n"
+              "\t\t\treturn changeServer(other.name.string)\n"
+              "\t\t}\n")
+
+          # After /warp base: if we came back to the same server, try again (up to 3 times).
+          sub(miner,
+              "\t\t\tPhase.WARP -> if (warpFinished(\"/warp base\", points.first().pos)) {\n"
+              "\t\t\t\tindex = 0\n"
+              "\t\t\t\tstartTravel()\n"
+              "\t\t\t}\n",
+              "\t\t\tPhase.WARP -> if (warpFinished(\"/warp base\", points.first().pos)) {\n"
+              "\t\t\t\tval from = swapFromServer\n"
+              "\t\t\t\tval current = moe.nea.firmament.util.SBData.locraw?.server\n"
+              "\t\t\t\tif (from != null && from == current && ++swapTries < 3) {\n"
+              "\t\t\t\t\tsay(\"still on server $current, trying again\")\n"
+              "\t\t\t\t\tsendWarp(Phase.ISLAND, \"is\")\n"
+              "\t\t\t\t} else {\n"
+              "\t\t\t\t\tif (from != null) say(if (from == current) \"could not leave server $current, going on here\" else \"now on server $current, mining again\")\n"
+              "\t\t\t\t\tswapFromServer = null\n"
+              "\t\t\t\t\tindex = 0\n"
+              "\t\t\t\t\tstartTravel()\n"
+              "\t\t\t\t}\n"
+              "\t\t\t}\n")
+
+          # Turning the miner off forgets a server change in progress.
+          sub(miner, "\tprivate fun stop() {\n\t\tAutoRefuel.cancel()\n\t\trelease()\n",
+              "\tprivate fun stop() {\n\t\tAutoRefuel.cancel()\n\t\trelease()\n\t\tswapFromServer = null\n\t\twarpCrowd.clear()\n")
+
+          sub("translations/en_us.json",
+              "If another player stays within the 10x10 area around you for 4 seconds, stops and runs /warp home.",
+              "If another player stays within the 10x10 area around you for 4 seconds, changes server (/is, then /warp base) "
+              "and starts the route again. Players already there when /warp base or /is lands are ignored. "
+              "Without Follow Route, or after 5 changes in 10 minutes, stops and runs /warp home instead.")
+
+          sub("GURICLIENT.md",
+              "- Terracotta Miner, player warp, macro checking and auto refuel ported from DanClient (CC0).\n",
+              "- Terracotta Miner, player warp, macro checking and auto refuel ported from DanClient (CC0).\n"
+              "- Player warp ignores players already at the /warp base or /is spot and changes server instead of stopping.\n")
+          PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: myrepo
