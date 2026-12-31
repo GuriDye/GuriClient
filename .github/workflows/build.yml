@@ -2286,6 +2286,7 @@ jobs:
           import moe.nea.firmament.events.CommandEvent
           import moe.nea.firmament.events.TickEvent
           import moe.nea.firmament.events.WorldRenderLastEvent
+          import moe.nea.firmament.features.items.EtherwarpOverlay
           import moe.nea.firmament.util.MC
           import moe.nea.firmament.util.SBData
           import moe.nea.firmament.util.data.Config
@@ -2305,19 +2306,20 @@ jobs:
           	/** Blocks that drop Umber in the Glacite Tunnels and Mineshafts. */
           	private val umberBlocks = setOf("terracotta", "brown_terracotta", "red_sandstone", "smooth_red_sandstone", "cut_red_sandstone")
 
-          	/** Etherwarp range in blocks. */
-          	private const val WARP_RANGE = 61.0
+          	/** Etherwarp range in blocks: 57, plus one per Transmission Tuner up to 61. */
+          	private val warpRange get() = TConfig.warpRange.toDouble()
 
           	@Config
           	object TConfig : ManagedConfig("umber-miner", Category.MINING) {
           		var enabled by toggle("enabled") { false }
           		var slot by integer("slot", 1, 9) { 1 }
           		var followRoute by toggle("follow-route") { true }
-          		var walk by toggle("walk") { true }
+          		var walk by toggle("walk") { false }
           		val walkDistance by integer("walk-distance", 5, 60) { 25 }
           		val veinRadius by integer("vein-radius", 2, 10) { 5 }
           		val veinCooldown by integer("vein-cooldown", 0, 600) { 60 }
           		var warpSlot by integer("warp-slot", 1, 9) { 2 }
+          		val warpRange by integer("warp-range", 45, 61) { 61 }
           		var wispSlot by integer("wisp-slot", 0, 9) { 0 }
           		var repeat by toggle("repeat") { true }
           		val route by string("route-v2") { DEFAULT_ROUTE }
@@ -2898,7 +2900,7 @@ jobs:
           	/** Rough travel time in ticks: walking about 4 blocks per second, one etherwarp about 30 ticks. */
           	private fun travelTicks(from: Vec3, to: BlockPos): Double {
           		val distance = from.distanceTo(Vec3.atCenterOf(to))
-          		val warp = 30.0 * (1 + (distance / (WARP_RANGE - 6)).toInt())
+          		val warp = 30.0 * (1 + (distance / (warpRange - 6)).toInt())
           		val walk = if (TConfig.walk && distance <= TConfig.walkDistance) distance * 5.0 else Double.MAX_VALUE
           		return minOf(warp, walk)
           	}
@@ -3121,8 +3123,36 @@ jobs:
           		say("${label(point)}: walking ${route.size} blocks")
           	}
 
-          	private fun reached(player: LocalPlayer, node: BlockPos) =
-          		Math.hypot(node.x + 0.5 - player.x, node.z + 0.5 - player.z) < 0.45 && kotlin.math.abs(player.y - node.y) < 1.0
+          	/**
+          	 * A node counts as reached when we stand on it, or when we are close and already past it in the
+          	 * direction of the next one. Without the second rule a sprint that misses the centre by half a
+          	 * block turns the camera all the way round to go back for it.
+          	 */
+          	private fun reached(player: LocalPlayer, index: Int): Boolean {
+          		val node = path[index]
+          		val dx = player.x - (node.x + 0.5)
+          		val dz = player.z - (node.z + 0.5)
+          		if (kotlin.math.abs(player.y - node.y) >= 1.0) return false
+          		if (Math.hypot(dx, dz) < 0.45) return true
+          		val next = path.getOrNull(index + 1) ?: return false
+          		val ax = (next.x - node.x).toDouble()
+          		val az = (next.z - node.z).toDouble()
+          		return Math.hypot(dx, dz) < 1.3 && dx * ax + dz * az > 0
+          	}
+
+          	/** A spot about 2.5 blocks ahead on the path, so the camera follows the path's line, not every block. */
+          	private fun lookAhead(player: LocalPlayer): BlockPos {
+          		var index = pathIndex
+          		while (index < path.size - 1) {
+          			val node = path[index]
+          			if (Math.hypot(node.x + 0.5 - player.x, node.z + 0.5 - player.z) >= 2.5) break
+          			// Do not look past a step up or down, or around a corner we have not reached yet.
+          			val next = path[index + 1]
+          			if (next.y != node.y) break
+          			index++
+          		}
+          		return path[index]
+          	}
 
           	private fun walkFailed(reason: String) {
           		walkFailures++
@@ -3136,7 +3166,7 @@ jobs:
           		val player = MC.player ?: return
           		val options = MC.instance.options
           		timer++
-          		while (pathIndex < path.size && reached(player, path[pathIndex])) pathIndex++
+          		while (pathIndex < path.size && reached(player, pathIndex)) pathIndex++
           		if (pathIndex >= path.size) {
           			releaseMove()
           			aimTarget = null
@@ -3147,12 +3177,16 @@ jobs:
           			return
           		}
           		val node = path[pathIndex]
-          		val eyeOffset = player.eyePosition.y - player.y
-          		val look = Vec3(node.x + 0.5, node.y + eyeOffset, node.z + 0.5)
-          		aimTarget = look
-          		val forward = kotlin.math.abs(aimDelta(player, look).x) < 30f
-          		hold(options.keyUp, forward)
-          		hold(options.keySprint, forward && !options.toggleSprint().get())
+          		val ahead = lookAhead(player)
+          		// Level with our eyes, so the view does not tip up and down on every step.
+          		val look = Vec3(ahead.x + 0.5, player.eyePosition.y, ahead.z + 0.5)
+          		val farEnough = Math.hypot(look.x - player.x, look.z - player.z) > 0.8
+          		// Right on top of the last node there is no direction to look in; keep the current one.
+          		aimTarget = if (farEnough) look else null
+          		val yawOff = if (farEnough) kotlin.math.abs(aimDelta(player, look).x) else 0f
+          		// Turn first for sharp corners, and only sprint when heading almost straight at it.
+          		hold(options.keyUp, yawOff < 45f)
+          		hold(options.keySprint, yawOff < 15f && !options.toggleSprint().get())
           		val horizontal = Math.hypot(node.x + 0.5 - player.x, node.z + 0.5 - player.z)
           		hold(options.keyJump, node.y > player.y + 0.5 && horizontal < 1.5 && player.onGround())
 
@@ -3171,7 +3205,35 @@ jobs:
 
           	// ---------------------------------------------------------------- etherwarp
 
-          	private fun canLandOn(pos: BlockPos) = solid(pos) && passable(pos.above()) && passable(pos.above(2))
+          	/**
+          	 * Hypixel's etherwarp rules, as Firmament's Etherwarp Overlay has them: blocks without collision in
+          	 * their default state (snow layers of any height, carpets, flowers) are passed through and count as
+          	 * free space. So snow is never the target itself: the block under it is, and the snow on top of
+          	 * it is no obstacle.
+          	 */
+          	private fun warpTransparent(pos: BlockPos): Boolean {
+          		val world = MC.world ?: return false
+          		return EtherwarpOverlay.isEtherwarpTransparent(world, pos)
+          	}
+
+          	private fun canLandOn(pos: BlockPos) =
+          		!warpTransparent(pos) && warpTransparent(pos.above()) && warpTransparent(pos.above(2))
+
+          	/** The block an etherwarp along this line would land on, with snow layers passed through. */
+          	private fun warpRay(start: Vec3, end: Vec3): EtherwarpOverlay.EtherwarpBlockHit.BlockHit? {
+          		val world = MC.world ?: return null
+          		return EtherwarpOverlay.raycastWithEtherwarpTransparency(world, start, end)
+          			as? EtherwarpOverlay.EtherwarpBlockHit.BlockHit
+          	}
+
+          	/** Snow on top of a landing block lifts us by its height. */
+          	private fun snowOn(pos: BlockPos): Double {
+          		val world = MC.world ?: return 0.0
+          		val above = pos.above()
+          		val state = world.getBlockState(above)
+          		if (!state.`is`(Blocks.SNOW)) return 0.0
+          		return state.getCollisionShape(world, above).max(net.minecraft.core.Direction.Axis.Y).coerceIn(0.0, 1.0)
+          	}
 
           	/**
           	 * A block near the vein to etherwarp onto: solid, two free blocks above, visible, and with as
@@ -3185,9 +3247,9 @@ jobs:
           		val spots = BlockPos.betweenClosed(point.pos.offset(-r, -r, -r), point.pos.offset(r, r, r))
           			.asSequence()
           			.map { it.immutable() }
-          			.filter { eye.distanceTo(Vec3.atCenterOf(it)) <= WARP_RANGE && canLandOn(it) }
+          			.filter { eye.distanceTo(Vec3.atCenterOf(it)) <= warpRange && canLandOn(it) }
           			.map { spot ->
-          				val standEye = Vec3(spot.x + 0.5, spot.y + 2.62, spot.z + 0.5)
+          				val standEye = Vec3(spot.x + 0.5, spot.y + 2.62 + snowOn(spot), spot.z + 0.5)
           				spot to umber.count { it != spot && standEye.distanceTo(Vec3.atCenterOf(it)) <= reach }
           			}
           			.filter { umber.isEmpty() || it.second > 0 }
@@ -3207,7 +3269,7 @@ jobs:
           		val now = eye.distanceTo(goal)
           		return points.asSequence()
           			.map { it.pos }
-          			.filter { it != point.pos && eye.distanceTo(Vec3.atCenterOf(it)) <= WARP_RANGE && canLandOn(it) }
+          			.filter { it != point.pos && eye.distanceTo(Vec3.atCenterOf(it)) <= warpRange && canLandOn(it) }
           			.filter { Vec3.atCenterOf(it).distanceTo(goal) < now - 4 }
           			.sortedBy { Vec3.atCenterOf(it).distanceTo(goal) }
           			.firstOrNull { aimCandidates(it).isNotEmpty() }
@@ -3314,38 +3376,25 @@ jobs:
           	}
 
           	/**
-          	 * Like world.clip, but goes on through snow layers, which cover many blocks in the
-          	 * Glacite Tunnels and would otherwise count as a different block in the way.
+          	 * True when using the item now would land on the goal: the etherwarp ray along our view hits it
+          	 * within range, and the normal crosshair is not on a chest, lever or door (those block etherwarp).
           	 */
-          	private fun clipThroughSnow(start: Vec3, end: Vec3, player: LocalPlayer): BlockHitResult {
-          		val world = MC.world!!
-          		val direction = end.subtract(start).normalize()
-          		var from = start
-          		var hit = world.clip(ClipContext(from, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))
-          		repeat(4) {
-          			if (hit.type != HitResult.Type.BLOCK) return hit
-          			if (!world.getBlockState(hit.blockPos).`is`(Blocks.SNOW)) return hit
-          			// Step just past this snow layer block and look again.
-          			val exit = net.minecraft.world.phys.AABB(hit.blockPos).clip(end, hit.location).orElse(hit.location)
-          			from = exit.add(direction.scale(0.01))
-          			if (from.distanceToSqr(start) >= end.distanceToSqr(start)) return hit
-          			hit = world.clip(ClipContext(from, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))
-          		}
-          		return hit
-          	}
-
           	private fun isLookingAtWarpTarget(player: LocalPlayer, goal: BlockPos): Boolean {
+          		val world = MC.world ?: return false
           		val eye = player.eyePosition
-          		val end = eye.add(player.lookAngle.scale(WARP_RANGE + 1))
-          		val hit = clipThroughSnow(eye, end, player)
-          		return hit.type == HitResult.Type.BLOCK && hit.blockPos == goal
+          		val hit = warpRay(eye, eye.add(player.lookAngle.scale(warpRange + 5))) ?: return false
+          		if (hit.blockPos != goal) return false
+          		if (eye.distanceTo(hit.accuratePos ?: Vec3.atCenterOf(goal)) > warpRange) return false
+          		val crosshair = MC.instance.hitResult as? BlockHitResult
+          		return crosshair == null || crosshair.type != HitResult.Type.BLOCK ||
+          			!EtherwarpOverlay.interactionBlocked.matches(world.getBlockState(crosshair.blockPos).typeHolder())
           	}
 
           	/**
           	 * Visible spots on the block, best first. A spot surrounded by other visible spots is still
           	 * hit when the aim is slightly off, unlike one at the edge of what can be seen.
           	 */
-          	private fun aimCandidates(pos: BlockPos, range: Double = WARP_RANGE): List<Vec3> {
+          	private fun aimCandidates(pos: BlockPos, range: Double = warpRange): List<Vec3> {
           		val player = MC.player ?: return listOf()
           		val eye = player.eyePosition
           		if (eye.distanceTo(Vec3.atCenterOf(pos)) > range + 1) return listOf()
@@ -3364,9 +3413,8 @@ jobs:
           			} }
           			val visible = Array(5) { i -> BooleanArray(5) { j ->
           				val spot = spots[i][j]
-          				val end = eye.add(spot.subtract(eye).scale(1.02))
-          				val hit = clipThroughSnow(eye, end, player)
-          				hit.type == HitResult.Type.BLOCK && hit.blockPos == pos && eye.distanceTo(hit.location) <= range
+          				val hit = warpRay(eye, eye.add(spot.subtract(eye).scale(1.02)))
+          				hit != null && hit.blockPos == pos && eye.distanceTo(hit.accuratePos ?: spot) <= range
           			} }
           			for (i in 0 until 5) for (j in 0 until 5) {
           				if (!visible[i][j]) continue
@@ -3381,7 +3429,7 @@ jobs:
           	}
 
           	/** A point on the block that is visible and within range, or null. */
-          	private fun aimPoint(pos: BlockPos, range: Double = WARP_RANGE): Vec3? {
+          	private fun aimPoint(pos: BlockPos, range: Double = warpRange): Vec3? {
           		val player = MC.player ?: return null
           		val world = MC.world ?: return null
           		val eye = player.eyePosition
@@ -3400,6 +3448,19 @@ jobs:
 
           	// ---------------------------------------------------------------- mining
 
+          	/**
+          	 * Distance plus how far the camera has to turn: 90 degrees counts like 3 blocks. Picking the
+          	 * plain nearest block makes the view swing from one side to the other between blocks.
+          	 */
+          	private fun turnCost(eye: Vec3, pos: BlockPos): Double {
+          		val player = MC.player ?: return eye.distanceTo(Vec3.atCenterOf(pos))
+          		val offset = Vec3.atCenterOf(pos).subtract(eye)
+          		val distance = offset.length()
+          		if (distance < 1e-6) return 0.0
+          		val cos = (offset.dot(player.lookAngle) / distance).coerceIn(-1.0, 1.0)
+          		return distance + Math.toDegrees(Math.acos(cos)) / 30.0
+          	}
+
           	private fun findTarget(eye: Vec3, feet: BlockPos, reach: Double): BlockPos? {
           		val r = reach.toInt() + 1
           		val standing = feet.below()
@@ -3408,7 +3469,7 @@ jobs:
           			.map { it.immutable() }
           			.filter { it != standing && it !in skipped && eye.distanceToSqr(Vec3.atCenterOf(it)) <= reach * reach }
           			.filter { minable(it) && aimPoint(it, reach) != null }
-          			.minByOrNull { eye.distanceToSqr(Vec3.atCenterOf(it)) }
+          			.minByOrNull { turnCost(eye, it) }
           	}
 
           	/** Mines one block at a time. Returns false when nothing is left in reach. */
@@ -3526,7 +3587,7 @@ jobs:
               ".follow-route": "Follow Route",
               ".follow-route.description": "Runs /warp base and visits the m points of the route (umber veins), quickest first. Mines as soon as umber is in reach, without standing exactly on the point. Off: mines umber in reach where you stand.",
               ".walk": "Walk Short Distances",
-              ".walk.description": "Walks to veins that are close instead of etherwarping. Etherwarps when the walk is too long or blocked.",
+              ".walk.description": "Walks to veins that are close instead of etherwarping. Etherwarps when the walk is too long or blocked. Off: moves by etherwarp only.",
               ".walk-distance": "Max Walking Distance",
               ".walk-distance.description": "Longest walk in blocks before it etherwarps instead.",
               ".vein-radius": "Vein Size",
@@ -3534,6 +3595,8 @@ jobs:
               ".vein-cooldown": "Vein Regrow Time (s)",
               ".vein-cooldown.description": "Seconds before a finished vein is visited again on the same server.",
               ".warp-slot": "Etherwarp Item Slot",
+              ".warp-range": "Etherwarp Range",
+              ".warp-range.description": "57 blocks, plus 1 per Transmission Tuner (up to 61). Too high makes etherwarps to far blocks fail.",
               ".wisp-slot": "Wisp Item Slot",
               ".wisp-slot.description": "Right clicks this slot when arriving at a vein marked w. 0 skips it.",
               ".repeat": "Change Server When Done",
