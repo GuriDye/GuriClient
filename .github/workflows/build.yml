@@ -2337,6 +2337,7 @@ jobs:
           		val route by string("route-v2") { DEFAULT_ROUTE }
           		val diamondRoute by string("diamond-route-v2") { DIAMOND_ROUTE }
           		val diamondWarp by string("diamond-warp") { "" }
+          		var diamondOrder by toggle("diamond-order") { true }
           		val arriveDelay by string("arrive-delay") { "0" }
           		val warpDelay by string("warp-delay") { "250" }
           		val leaveDelay by string("leave-delay") { "500" }
@@ -2377,6 +2378,20 @@ jobs:
           	private val visitedAt = HashMap<BlockPos, Long>()
           	/** Veins that could not be reached on this server. */
           	private val unreachable = mutableSetOf<BlockPos>()
+
+          	/** Diamond veins are visited in route order, round and round, starting with the nearest one. */
+          	private val inOrder get() = TConfig.target == Target.DIAMOND && TConfig.diamondOrder
+          	/** The vein visited last in route order, or null at the start. */
+          	private var lastInOrder: Point? = null
+          	/** Veins in a row that could not be reached, so it does not go round forever for nothing. */
+          	private var failedInOrder = 0
+          	/** Since when we wait for the next vein in order to grow back, or 0. */
+          	private var regrowSince = 0L
+          	/**
+          	 * In order: the vein's blocks that were there when mining began and have not been mined yet.
+          	 * Blocks that grow back meanwhile are left for the next round. Null before mining begins.
+          	 */
+          	private var visitBlocks: MutableSet<BlockPos>? = null
           	private var moves = 0
           	private var repositions = 0
           	/** When and where the Will-o'-wisp was last placed. */
@@ -2777,6 +2792,9 @@ jobs:
           			return
           		}
 
+          		// Once a block is gone it stays off the list, even when it grows back.
+          		visitBlocks?.removeIf { !isUmber(it) }
+
           		if (waitTicks > 0) {
           			waitTicks--
           			return
@@ -2786,6 +2804,7 @@ jobs:
           			Phase.IDLE -> {
           				points = parseRoute(routeText) ?: return disable("the route setting is invalid or has no m points")
           				activeTarget = TConfig.target
+          				resetOrder()
           				release()
           				resetVein()
           				val warp = startWarp
@@ -2859,7 +2878,23 @@ jobs:
           		vein = null
           		moves = 0
           		repositions = 0
+          		regrowSince = 0L
+          		visitBlocks = null
           		skipped.clear()
+          	}
+
+          	private fun resetOrder() {
+          		lastInOrder = null
+          		failedInOrder = 0
+          	}
+
+          	/** The vein after the last one in route order, or the nearest one at the start. */
+          	private fun nextInOrder(player: LocalPlayer): Point? {
+          		val veins = points.filter { it.mine }
+          		if (veins.isEmpty()) return null
+          		val last = veins.indexOf(lastInOrder)
+          		if (last < 0) return veins.minByOrNull { player.eyePosition.distanceToSqr(Vec3.atCenterOf(it.pos)) }
+          		return veins[(last + 1) % veins.size]
           	}
 
           	private fun finishVein() {
@@ -2869,8 +2904,13 @@ jobs:
 
           	private fun giveUp(point: Point, reason: String) {
           		say("${label(point)} skipped: $reason")
-          		unreachable.add(point.pos)
           		resetVein()
+          		if (inOrder) {
+          			// Only skipped for this round.
+          			if (++failedInOrder >= points.count { it.mine }) return disable("off (none of the veins could be reached)")
+          		} else {
+          			unreachable.add(point.pos)
+          		}
           		phase = Phase.PLAN
           	}
 
@@ -2887,7 +2927,15 @@ jobs:
 
           	/** With a route only umber that belongs to a vein, so nothing at Base Camp is touched. */
           	private fun minable(pos: BlockPos): Boolean =
-          		isUmber(pos) && (!TConfig.followRoute || points.any { it.mine && inVein(it, pos) })
+          		isUmber(pos) && when {
+          			!TConfig.followRoute -> true
+          			inOrder -> vein?.let { ownedBy(it, pos) } == true && visitBlocks?.contains(pos) != false
+          			else -> points.any { it.mine && inVein(it, pos) }
+          		}
+
+          	/** In the vein and closer to its point than to any other vein's, as veins can overlap. */
+          	private fun ownedBy(point: Point, pos: BlockPos): Boolean =
+          		inVein(point, pos) && points.none { it.mine && it !== point && it.pos.distSqr(pos) < point.pos.distSqr(pos) }
 
           	/** Umber of a vein that has not been given up on here, or null while its chunk is not loaded. */
           	private fun umberOf(point: Point): List<BlockPos>? {
@@ -2896,7 +2944,8 @@ jobs:
           		val r = TConfig.veinRadius
           		return BlockPos.betweenClosed(point.pos.offset(-r, -r, -r), point.pos.offset(r, r, r))
           			.asSequence()
-          			.filter { isUmber(it) && it !in skipped }
+          			.filter { isUmber(it) && it !in skipped &&
+          				(!inOrder || ownedBy(point, it) && (point !== vein || visitBlocks?.contains(it) != false)) }
           			.map { it.immutable() }
           			.toList()
           	}
@@ -2944,6 +2993,12 @@ jobs:
           	private fun plan() {
           		val player = MC.player ?: return
           		release()
+          		if (inOrder && vein == null) {
+          			val next = nextInOrder(player) ?: return noVeinLeft()
+          			resetVein()
+          			vein = next
+          			lastInOrder = next
+          		}
           		// Umber already in reach: mine it, wherever we are.
           		if (findTarget(player.eyePosition, player.blockPosition(), player.blockInteractionRange()) != null) {
           			if (wispDue(player, true)) return startWisp(Phase.MINE)
@@ -2955,6 +3010,19 @@ jobs:
           		} ?: return noVeinLeft()
           		val blocks = umberOf(point)
           		if (blocks != null && blocks.isEmpty()) {
+          			// In order: wait for a vein that has not grown back yet, but not forever.
+          			if (inOrder && moves == 0 && repositions == 0) {
+          				val now = System.currentTimeMillis()
+          				if (regrowSince == 0L) {
+          					regrowSince = now
+          					say("${label(point)}: waiting for it to grow back")
+          				}
+          				if (now - regrowSince < TConfig.veinCooldown * 1000L) {
+          					waitTicks = 5
+          					return
+          				}
+          				say("${label(point)} skipped: still empty")
+          			}
           			finishVein()
           			return
           		}
@@ -3030,7 +3098,9 @@ jobs:
           	}
 
           	private fun startMine() {
+          		if (inOrder && visitBlocks == null) visitBlocks = vein?.let { umberOf(it) }?.toMutableSet()
           		emptyCycles = 0
+          		failedInOrder = 0
           		waitingSaid = false
           		timer = 0
           		target = null
@@ -3439,6 +3509,7 @@ jobs:
               '\t\tRow("Target", { miner.target.label }) {\n'
               '\t\t\tminer.target = UmberMiner.Target.entries[(miner.target.ordinal + 1) % UmberMiner.Target.entries.size]\n'
               '\t\t},\n'
+              '\t\tRow("Diamond Fixed Order", { flag(miner.diamondOrder) }) { miner.diamondOrder = !miner.diamondOrder },\n'
               '\t\tRow("Follow Route",')
           # One more row on the Mining tab: taller panel.
           sub(gui, "maxOf(4, height / 2 - 122)", "maxOf(4, height / 2 - 133)")
@@ -3478,7 +3549,9 @@ jobs:
               ".vein-radius": "Vein Size",
               ".vein-radius.description": "Blocks around an m point that belong to its vein. Umber outside every vein is never mined while following the route.",
               ".vein-cooldown": "Vein Regrow Time (s)",
-              ".vein-cooldown.description": "Seconds before a finished vein is visited again on the same server.",
+              ".vein-cooldown.description": "Seconds before a finished vein is visited again on the same server. In fixed order: the longest wait for an empty vein to grow back before it is skipped for that round.",
+              ".diamond-order": "Diamond Fixed Order",
+              ".diamond-order.description": "Visits the diamond veins in route order, round and round (2, 3, 1, 2, 3...), starting with the nearest one. Stays on the server. Blocks that grow back while mining a vein are left for the next round. Off: quickest vein first.",
               ".warp-slot": "Etherwarp Item Slot",
               ".warp-range": "Etherwarp Range",
               ".warp-range.description": "57 blocks, plus 1 per Transmission Tuner (up to 61). Too high makes etherwarps to far blocks fail.",
