@@ -2284,6 +2284,7 @@ jobs:
           import moe.nea.firmament.commands.thenExecute
           import moe.nea.firmament.commands.thenLiteral
           import moe.nea.firmament.events.CommandEvent
+          import moe.nea.firmament.events.ProcessChatEvent
           import moe.nea.firmament.events.TickEvent
           import moe.nea.firmament.events.WorldRenderLastEvent
           import moe.nea.firmament.features.items.EtherwarpOverlay
@@ -2303,8 +2304,8 @@ jobs:
           object UmberMiner {
           	private const val DEFAULT_ROUTE = "-7,151,243; 18,149,269; 21,144,276,m,w; 25,150,292,m; 7,145,324,m,w; 9,147,336,m; 5,146,349,m; -9,145,365,m,w; -26,129,367,m,w; -1,130,338; 20,122,352,m,w; 24,122,361,m; 32,121,357,m; 45,119,375,m,w; 40,119,372,m; 59,119,360,m; 83,149,347,m,w; 102,150,334,m; 93,150,326,m; 69,150,325,m; 72,152,321,m; 79,146,310,m; 104,153,287,m"
 
-          	/** Diamond spots in the Royal Mines (Dwarven Mines), from ShatteredAlloy's Skytils waypoints. */
-          	private const val DIAMOND_ROUTE = "159,145,36,m; 149,128,40,m; 148,128,43,m; 126,134,45,m; 119,136,48,m; 144,128,43,m; 160,142,35,m; 152,128,41,m; 121,138,48,m; 123,135,47,m; 156,144,34,m; 164,143,38,m; 121,136,47,m; 129,134,45,m; 165,140,38,m; 131,132,46,m; 161,141,38,m; 124,134,49,m; 154,128,38,m; 127,136,47,m; 142,128,46,m"
+          	/** Three diamond veins in the Royal Mines (Dwarven Mines), close enough for one Will-o'-wisp. */
+          	private const val DIAMOND_ROUTE = "161,141,38,m; 147,129,45,m; 148,134,37,m"
 
           	/** What the miner mines, each with its own route. */
           	enum class Target(val label: String, val blocks: Set<String>) : net.minecraft.util.StringRepresentable {
@@ -2332,9 +2333,12 @@ jobs:
           		var warpSlot by integer("warp-slot", 1, 9) { 2 }
           		val warpRange by integer("warp-range", 45, 61) { 61 }
           		var wispSlot by integer("wisp-slot", 0, 9) { 0 }
+          		val wispDuration by integer("wisp-duration", 30, 600) { 300 }
+          		val wispEarly by integer("wisp-early", 0, 60) { 10 }
+          		var useAbility by toggle("use-ability") { true }
           		var repeat by toggle("repeat") { true }
           		val route by string("route-v2") { DEFAULT_ROUTE }
-          		val diamondRoute by string("diamond-route") { DIAMOND_ROUTE }
+          		val diamondRoute by string("diamond-route-v2") { DIAMOND_ROUTE }
           		val diamondWarp by string("diamond-warp") { "" }
           		val arriveDelay by string("arrive-delay") { "0" }
           		val warpDelay by string("warp-delay") { "250" }
@@ -2379,7 +2383,13 @@ jobs:
           	private var moves = 0
           	private var repositions = 0
           	private var walkFailures = 0
-          	private var wispUsed = false
+          	/** When and where the Will-o'-wisp was last placed. */
+          	private var wispAt = 0L
+          	private var wispPos: Vec3? = null
+          	private var afterWisp = Phase.MINE
+          	/** Pickaxe ability: when it is ready again (0 = as far as we know, now), and the last try. */
+          	private var abilityReadyAt = 0L
+          	private var abilityTriedAt = 0L
           	/** Server changes in a row without mining anything, so it does not hop forever. */
           	private var emptyCycles = 0
 
@@ -2611,6 +2621,7 @@ jobs:
           		phase = Phase.IDLE
           		waitTicks = 0
           		waitingSaid = false
+          		wispPos = null
           		target = null
           		skipped.clear()
           		vein = null
@@ -2725,6 +2736,7 @@ jobs:
           			// A new server has new veins.
           			visitedAt.clear()
           			unreachable.clear()
+          			wispPos = null
           			if (TConfig.enabled && phase != Phase.WARP && phase != Phase.ISLAND) return disable("off (world changed)")
           		}
           		// Delayed /warp home after a macro check. Turning the miner on again cancels it.
@@ -2786,7 +2798,9 @@ jobs:
           		}
 
           		if (!TConfig.followRoute) {
+          			if (phase == Phase.WISP) return wispTick(player)
           			phase = Phase.IDLE
+          			if (wispDue(player, false)) return startWisp(Phase.IDLE)
           			if (event.tickCount % 100 == 0) skipped.clear()
           			if (mineNearby()) idleSaid = false
           			else if (!idleSaid) {
@@ -2840,14 +2854,10 @@ jobs:
 
           			Phase.ETHERWARP -> etherwarp()
 
-          			Phase.WISP -> {
-          				timer++
-          				if (timer == 1) player.inventory.selectedSlot = TConfig.wispSlot - 1
-          				if (timer == 5) MC.instance.gameMode?.useItem(player, InteractionHand.MAIN_HAND)
-          				if (timer >= 8) startMine()
-          			}
+          			Phase.WISP -> wispTick(player)
 
           			Phase.MINE -> {
+          				if (wispDue(player, false)) return startWisp(Phase.MINE)
           				// Wait a few ticks without any target before moving on.
           				if (mineNearby()) timer = 0 else if (++timer >= delayTicks(TConfig.leaveDelay, 500, 100)) afterMine()
           			}
@@ -2891,7 +2901,6 @@ jobs:
           		moves = 0
           		repositions = 0
           		walkFailures = 0
-          		wispUsed = false
           		skipped.clear()
           	}
 
@@ -2981,15 +2990,7 @@ jobs:
           		release()
           		// Umber already in reach: mine it, wherever we are.
           		if (findTarget(player.eyePosition, player.blockPosition(), player.blockInteractionRange()) != null) {
-          			val current = vein
-          			if (current != null && current.wisp && TConfig.wispSlot > 0 && !wispUsed &&
-          				player.eyePosition.distanceTo(Vec3.atCenterOf(current.pos)) <= TConfig.veinRadius + 6
-          			) {
-          				wispUsed = true
-          				timer = 0
-          				phase = Phase.WISP
-          				return
-          			}
+          			if (wispDue(player, true)) return startWisp(Phase.MINE)
           			return startMine()
           		}
           		val point = vein ?: pickVein(player)?.also {
@@ -3013,6 +3014,69 @@ jobs:
           		val longPath = if (canWalk) findPath(player, blocks!!, TConfig.walkDistance * 3) else null
           		if (longPath != null) return startWalk(longPath, point)
           		giveUp(point, "no visible etherwarp spot and no walking path")
+          	}
+
+          	/**
+          	 * The Will-o'-wisp is due at the start, a few seconds before it runs out, and, when we are about
+          	 * to mine somewhere new, if it stands too far away to buff us (it reaches 30 blocks).
+          	 */
+          	private fun wispDue(player: LocalPlayer, arriving: Boolean): Boolean {
+          		if (TConfig.wispSlot <= 0) return false
+          		val last = wispPos ?: return true
+          		val age = System.currentTimeMillis() - wispAt
+          		if (age >= (TConfig.wispDuration - TConfig.wispEarly).coerceAtLeast(5) * 1000L) return true
+          		return arriving && player.position().distanceTo(last) > 25
+          	}
+
+          	private fun startWisp(next: Phase) {
+          		release()
+          		target = null
+          		afterWisp = next
+          		timer = 0
+          		phase = Phase.WISP
+          	}
+
+          	private fun wispTick(player: LocalPlayer) {
+          		timer++
+          		if (timer == 1) player.inventory.selectedSlot = TConfig.wispSlot - 1
+          		if (timer == 5) {
+          			MC.instance.gameMode?.useItem(player, InteractionHand.MAIN_HAND)
+          			wispAt = System.currentTimeMillis()
+          			wispPos = player.position()
+          			say("Will-o'-wisp placed")
+          		}
+          		if (timer >= 8) {
+          			player.inventory.selectedSlot = TConfig.slot - 1
+          			if (afterWisp == Phase.MINE) startMine() else {
+          				timer = 0
+          				phase = afterWisp
+          			}
+          		}
+          	}
+
+          	private val abilityCooldown = "ability is on cooldown for (\\d+)s".toRegex()
+
+          	/** Keeps track of the pickaxe ability from Hypixel's chat messages. */
+          	@Subscribe
+          	fun onChat(event: ProcessChatEvent) {
+          		val text = event.unformattedString
+          		val now = System.currentTimeMillis()
+          		when {
+          			text.endsWith("is now available!") -> abilityReadyAt = 0L
+          			// Normally followed by "... is now available!"; try again after a minute in case that is missed.
+          			text.startsWith("You used your ") && text.endsWith("Pickaxe Ability!") -> abilityReadyAt = now + 60_000
+          			else -> abilityCooldown.find(text)?.let { abilityReadyAt = now + it.groupValues[1].toLong() * 1000 }
+          		}
+          	}
+
+          	/** Right clicks the drill for its ability (Mining Speed Boost and the like) whenever it is ready. */
+          	private fun tryAbility(player: LocalPlayer) {
+          		if (!TConfig.useAbility) return
+          		val now = System.currentTimeMillis()
+          		if (now < abilityReadyAt || now - abilityTriedAt < 3000) return
+          		abilityTriedAt = now
+          		player.inventory.selectedSlot = TConfig.slot - 1
+          		MC.instance.gameMode?.useItem(player, InteractionHand.MAIN_HAND)
           	}
 
           	private fun startMine() {
@@ -3551,6 +3615,7 @@ jobs:
           			return if (++missTicks > 3) skip(current) else true
           		}
           		missTicks = 0
+          		if (!pressing) tryAbility(player)
           		MC.instance.options.keyAttack.isDown = true
           		pressing = true
           		return true
@@ -3620,6 +3685,11 @@ jobs:
               '\t\tRow("Follow Route",')
           # One more row on the Mining tab: taller panel.
           sub(gui, "maxOf(4, height / 2 - 122)", "maxOf(4, height / 2 - 133)")
+          sub(gui, 'Row("Wisp Slot",', 'Row("Will-o\'-wisp Slot",')
+          sub(gui, 'listOf("Mining", "Items", "Refuel")', 'listOf("Mining", "Items", "Extra")')
+          sub(gui, "miner.abiphoneSlot = miner.abiphoneSlot % 9 + 1 },\n",
+              "miner.abiphoneSlot = miner.abiphoneSlot % 9 + 1 },\n"
+              '\t\tRow("Mining Ability", { flag(miner.useAbility) }) { miner.useAbility = !miner.useAbility },\n')
           sub(gui, "top + 244,", "top + 266,")
           sub(gui, "top + 230,", "top + 252,")
           sub(gui, "226.0..242.0", "248.0..264.0")
@@ -3641,8 +3711,8 @@ jobs:
               ".target.description": "Umber: terracotta, brown terracotta and red sandstone in the Glacite Tunnels, from /warp base. Diamond: diamond ore and blocks in the Royal Mines. Each has its own route.",
               ".target.choice.umber": "Umber",
               ".target.choice.diamond": "Diamond",
-              ".diamond-route": "Diamond Route",
-              ".diamond-route.description": "Route used with the Diamond target, same format as Route.",
+              ".diamond-route-v2": "Diamond Route",
+              ".diamond-route-v2.description": "Route used with the Diamond target, same format as Route.",
               ".diamond-warp": "Diamond Start Command",
               ".diamond-warp.description": "Command that brings you to the diamond route, for example warp forge. Empty: start where you stand (no server changes then).",
               ".slot": "Hotbar Slot",
@@ -3660,12 +3730,18 @@ jobs:
               ".warp-slot": "Etherwarp Item Slot",
               ".warp-range": "Etherwarp Range",
               ".warp-range.description": "57 blocks, plus 1 per Transmission Tuner (up to 61). Too high makes etherwarps to far blocks fail.",
-              ".wisp-slot": "Wisp Item Slot",
-              ".wisp-slot.description": "Right clicks this slot when arriving at a vein marked w. 0 skips it.",
+              ".wisp-slot": "Will-o'-wisp Slot",
+              ".wisp-slot.description": "Hotbar slot (1-9) with your Will-o'-wisp or other mining lantern. Placed when mining starts, again shortly before it runs out, and again when mining more than 25 blocks away from it. 0: never.",
+              ".wisp-duration": "Will-o'-wisp Duration (s)",
+              ".wisp-duration.description": "How long one stays placed. Mining lanterns last 5 minutes (300).",
+              ".wisp-early": "Place Again Before End (s)",
+              ".wisp-early.description": "Seconds before it runs out to place the next one.",
+              ".use-ability": "Use Mining Ability",
+              ".use-ability.description": "Right clicks the drill for its pickaxe ability (Mining Speed Boost, Pickobulus...) whenever it is ready, going by Hypixel's chat messages.",
               ".repeat": "Change Server When Done",
               ".repeat.description": "When no vein is ready, runs /is and starts again with the start command. Off, or without a start command: waits for the veins to grow back.",
               ".route-v2": "Route",
-              ".route-v2.description": "x,y,z,m,w separated by ; where m marks an umber vein and w uses the wisp slot there. Points without m are used as etherwarp stops on the way.",
+              ".route-v2.description": "x,y,z,m,w separated by ; where m marks a vein. Points without m are used as etherwarp stops on the way. (w is no longer used: see Will-o'-wisp Slot.)",
               ".arrive-delay": "Delay After Arriving (ms)",
               ".arrive-delay.description": "Wait after walking or an etherwarp before looking for umber. Steps of 50 ms.",
               ".warp-delay": "Delay Before Etherwarp (ms)",
