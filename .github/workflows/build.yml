@@ -2256,7 +2256,7 @@ jobs:
               "- Terracotta Miner, player warp, macro checking and auto refuel ported from DanClient (CC0).\n"
               "- Player warp ignores players already at the /warp base or /is spot and changes server instead of stopping.\n")
           PY
-      - name: umber miner with walking and planned veins
+      - name: umber miner moving by etherwarp
         working-directory: src
         run: |
           cat > src/main/kotlin/features/world/UmberMiner.kt <<'KOTLIN'
@@ -2267,7 +2267,6 @@ jobs:
           package moe.nea.firmament.features.world
 
           import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents
-          import net.minecraft.client.KeyMapping
           import net.minecraft.client.player.LocalPlayer
           import net.minecraft.core.BlockPos
           import net.minecraft.core.registries.BuiltInRegistries
@@ -2297,7 +2296,7 @@ jobs:
           /**
            * GuriClient: Umber Miner. Settings are in the /guri GUI under Mining. /guri umber on|off also works.
            * With "follow route" it runs /warp base and visits the m points of the route (umber veins) in the
-           * order that is quickest from where it stands. Short distances are walked, long ones etherwarped,
+           * order that is quickest from where it stands. It moves by etherwarp only (never walks),
            * and it mines as soon as umber is in reach, without having to stand exactly on the point.
            * Off by default. Use only where the server permits these features.
            */
@@ -2326,8 +2325,6 @@ jobs:
           		var target by choice("target") { Target.UMBER }
           		var slot by integer("slot", 1, 9) { 1 }
           		var followRoute by toggle("follow-route") { true }
-          		var walk by toggle("walk") { false }
-          		val walkDistance by integer("walk-distance", 5, 60) { 25 }
           		val veinRadius by integer("vein-radius", 2, 10) { 5 }
           		val veinCooldown by integer("vein-cooldown", 0, 600) { 60 }
           		var warpSlot by integer("warp-slot", 1, 9) { 2 }
@@ -2351,7 +2348,7 @@ jobs:
           		var abiphoneSlot by integer("abiphone-slot", 1, 9) { 3 }
           	}
 
-          	private enum class Phase { IDLE, WARP, ISLAND, PLAN, WALK, ETHERWARP, WISP, MINE }
+          	private enum class Phase { IDLE, WARP, ISLAND, PLAN, ETHERWARP, WISP, MINE }
 
           	private val routeText get() = if (TConfig.target == Target.DIAMOND) TConfig.diamondRoute else TConfig.route
 
@@ -2382,7 +2379,6 @@ jobs:
           	private val unreachable = mutableSetOf<BlockPos>()
           	private var moves = 0
           	private var repositions = 0
-          	private var walkFailures = 0
           	/** When and where the Will-o'-wisp was last placed. */
           	private var wispAt = 0L
           	private var wispPos: Vec3? = null
@@ -2393,14 +2389,6 @@ jobs:
           	/** Server changes in a row without mining anything, so it does not hop forever. */
           	private var emptyCycles = 0
 
-          	// Walking.
-          	private var path = listOf<BlockPos>()
-          	private var pathIndex = 0
-          	private var lastProgress: Vec3? = null
-          	private var stuckChecks = 0
-          	/** Keys the miner holds itself, so they are not taken for the player's own input. */
-          	private val held = mutableSetOf<KeyMapping>()
-          	private var lastTickPos: Vec3? = null
 
           	// Etherwarp.
           	private var warpGoal: BlockPos? = null
@@ -2497,17 +2485,15 @@ jobs:
           		}
           	}
 
-          	/** Mined block green, current vein yellow, etherwarp goal magenta, walking path blue. */
+          	/** Mined block green, current vein yellow, etherwarp goal magenta. */
           	@Subscribe
           	fun onWorldRender(event: WorldRenderLastEvent) {
           		if (!TConfig.enabled) return
           		val mining = target
           		val current = if (TConfig.followRoute) vein else null
           		val goal = if (phase == Phase.ETHERWARP) warpGoal else null
-          		val walking = if (phase == Phase.WALK) path.drop(pathIndex) else listOf()
-          		if (mining == null && current == null && goal == null && walking.isEmpty()) return
+          		if (mining == null && current == null && goal == null) return
           		RenderInWorldContext.renderInWorld(event) {
-          			walking.forEach { block(it, 0x2000AAFF) }
           			if (current != null) {
           				block(current.pos, 0x50FFFF00)
           				wireframeCube(current.pos, 4F)
@@ -2588,26 +2574,9 @@ jobs:
           		sneaking = false
           	}
 
-          	private fun hold(key: KeyMapping, down: Boolean) {
-          		if (down) {
-          			key.isDown = true
-          			held.add(key)
-          		} else if (held.remove(key)) {
-          			key.isDown = false
-          		}
-          	}
-
-          	private fun releaseMove() {
-          		val options = MC.instance.options
-          		hold(options.keyUp, false)
-          		hold(options.keyJump, false)
-          		hold(options.keySprint, false)
-          	}
-
           	private fun release() {
           		releaseAttack()
           		releaseSneak()
-          		releaseMove()
           		aimTarget = null
           		lastAimFrame = 0L
           	}
@@ -2626,7 +2595,6 @@ jobs:
           		skipped.clear()
           		vein = null
           		warpGoal = null
-          		path = listOf()
           	}
 
           	private fun disable(reason: String) {
@@ -2648,8 +2616,8 @@ jobs:
           	}
 
           	/**
-          	 * Real input only: movement keys or the mouse. Keys the miner holds itself and its own turning
-          	 * do not count. The first half second after a menu closes is ignored.
+          	 * Real input only: movement keys or the mouse. The miner's own turning does not count.
+          	 * The first half second after a menu closes is ignored.
           	 */
           	private fun playerTookOver(): Boolean {
           		val mouse = MC.instance.mouseHandler
@@ -2659,7 +2627,7 @@ jobs:
           		}
           		val options = MC.instance.options
           		val keys = listOf(options.keyUp, options.keyDown, options.keyLeft, options.keyRight, options.keyJump)
-          		if (keys.any { it.isDown && it !in held }) return true
+          		if (keys.any { it.isDown }) return true
           		val base = mouseBase ?: return false
           		// A few pixels of tolerance so a bumped desk does not count.
           		return Math.hypot(mouse.xpos() - base.first, mouse.ypos() - base.second) > 8
@@ -2710,12 +2678,6 @@ jobs:
           		val expected = TConfig.followRoute && (phase == Phase.WARP || phase == Phase.ISLAND ||
           			(phase == Phase.ETHERWARP && warpUseTick != 0))
           		if (expected) return
-          		// While walking the server sometimes puts us back a little; that is not a check.
-          		val before = lastTickPos
-          		val player = MC.player
-          		if (kind == "teleported" && phase == Phase.WALK && before != null && player != null &&
-          			player.position().distanceTo(before) < 2.0
-          		) return
           		val time = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
           		disable("macro check: the server $kind you at $time")
           		MC.instance.soundManager.play(
@@ -2747,7 +2709,6 @@ jobs:
           			return stop()
           		}
           		val player = MC.player ?: return release()
-          		lastTickPos = player.position()
 
           		val nearby = if (TConfig.playerWarp) nearbyPlayers(player) else listOf()
           		val warping = phase == Phase.WARP || phase == Phase.ISLAND
@@ -2850,8 +2811,6 @@ jobs:
 
           			Phase.PLAN -> plan()
 
-          			Phase.WALK -> walk()
-
           			Phase.ETHERWARP -> etherwarp()
 
           			Phase.WISP -> wispTick(player)
@@ -2900,7 +2859,6 @@ jobs:
           		vein = null
           		moves = 0
           		repositions = 0
-          		walkFailures = 0
           		skipped.clear()
           	}
 
@@ -2943,12 +2901,10 @@ jobs:
           			.toList()
           	}
 
-          	/** Rough travel time in ticks: walking about 4 blocks per second, one etherwarp about 30 ticks. */
+          	/** Rough travel time in ticks: about 30 per etherwarp. */
           	private fun travelTicks(from: Vec3, to: BlockPos): Double {
           		val distance = from.distanceTo(Vec3.atCenterOf(to))
-          		val warp = 30.0 * (1 + (distance / (warpRange - 6)).toInt())
-          		val walk = if (TConfig.walk && distance <= TConfig.walkDistance) distance * 5.0 else Double.MAX_VALUE
-          		return minOf(warp, walk)
+          		return 30.0 * (1 + (distance / (warpRange - 6)).toInt())
           	}
 
           	/**
@@ -3005,15 +2961,9 @@ jobs:
           		if (moves >= 8) return giveUp(point, "still not there after 8 moves")
           		moves++
 
-          		val canWalk = TConfig.walk && walkFailures < 2 && blocks != null
-          		val walkPath = if (canWalk) findPath(player, blocks!!, TConfig.walkDistance) else null
-          		if (walkPath != null) return startWalk(walkPath, point)
           		landingFor(point, blocks, player)?.let { return startWarp(it, point, "etherwarping") }
           		hopToward(point, player)?.let { return startWarp(it, point, "etherwarping towards") }
-          		// No etherwarp spot in sight: a longer walk is still better than giving up.
-          		val longPath = if (canWalk) findPath(player, blocks!!, TConfig.walkDistance * 3) else null
-          		if (longPath != null) return startWalk(longPath, point)
-          		giveUp(point, "no visible etherwarp spot and no walking path")
+          		giveUp(point, "no visible etherwarp spot")
           	}
 
           	/**
@@ -3087,7 +3037,7 @@ jobs:
           		phase = Phase.MINE
           	}
 
-          	/** When nothing is left in reach: walk or warp to the rest of the vein, or go to the next one. */
+          	/** When nothing is left in reach: etherwarp to the rest of the vein, or go to the next one. */
           	private fun afterMine() {
           		timer = 0
           		releaseAttack()
@@ -3110,206 +3060,13 @@ jobs:
           		phase = Phase.PLAN
           	}
 
-          	/** After walking or an etherwarp: what was not visible from the old spot may be now. */
+          	/** After an etherwarp: what was not visible from the old spot may be now. */
           	private fun arrived() {
           		release()
           		skipped.clear()
           		target = null
           		phase = Phase.PLAN
           		waitTicks = delayTicks(TConfig.arriveDelay, 0)
-          	}
-
-          	// ---------------------------------------------------------------- walking
-
-          	private fun passable(pos: BlockPos): Boolean {
-          		val world = MC.world ?: return false
-          		val state = world.getBlockState(pos)
-          		// Snow layers cover much of the Glacite Tunnels and are walked over.
-          		if (state.`is`(Blocks.SNOW)) return true
-          		return state.getCollisionShape(world, pos).isEmpty && world.getFluidState(pos).isEmpty
-          	}
-
-          	private fun solid(pos: BlockPos): Boolean {
-          		val world = MC.world ?: return false
-          		return !world.getBlockState(pos).getCollisionShape(world, pos).isEmpty
-          	}
-
-          	private fun standable(pos: BlockPos) = passable(pos) && passable(pos.above()) && solid(pos.below())
-
-          	private class Node(val pos: BlockPos, val cost: Double, val estimate: Double, val parent: Node?)
-
-          	private val directions = listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1, 1 to 1, 1 to -1, -1 to 1, -1 to -1)
-
-          	/** Places to stand next, with their cost: straight, diagonal, one up with a jump, or up to 3 down. */
-          	private fun neighbors(pos: BlockPos): List<Pair<BlockPos, Double>> {
-          		val result = mutableListOf<Pair<BlockPos, Double>>()
-          		for ((dx, dz) in directions) {
-          			val side = pos.offset(dx, 0, dz)
-          			if (dx != 0 && dz != 0) {
-          				// No cutting corners: both straight neighbours must be free.
-          				val a = pos.offset(dx, 0, 0)
-          				val b = pos.offset(0, 0, dz)
-          				if (passable(a) && passable(a.above()) && passable(b) && passable(b.above()) && standable(side))
-          					result.add(side to 1.414)
-          				continue
-          			}
-          			if (standable(side)) {
-          				result.add(side to 1.0)
-          				continue
-          			}
-          			val up = side.above()
-          			if (!passable(side) && standable(up) && passable(pos.above(2))) {
-          				result.add(up to 2.0)
-          				continue
-          			}
-          			if (passable(side) && passable(side.above())) {
-          				for (drop in 1..3) {
-          					val down = side.below(drop)
-          					if (!passable(down)) break
-          					if (standable(down)) {
-          						result.add(down to 1.0 + drop * 0.5)
-          						break
-          					}
-          				}
-          			}
-          		}
-          		return result
-          	}
-
-          	/** A* to any spot other than this one with umber of the vein in reach, or null. */
-          	private fun findPath(player: LocalPlayer, goals: List<BlockPos>, maxCost: Int): List<BlockPos>? {
-          		if (goals.isEmpty()) return null
-          		var start = player.blockPosition()
-          		if (!passable(start)) start = start.above()
-          		val reach = player.blockInteractionRange() - 0.4
-          		val reachSq = reach * reach
-          		val centers = goals.map { Vec3.atCenterOf(it) }
-          		val middle = centers.fold(Vec3.ZERO) { sum, it -> sum.add(it) }.scale(1.0 / centers.size)
-          		val spread = centers.maxOf { it.distanceTo(middle) }
-          		fun eyeAt(pos: BlockPos) = Vec3(pos.x + 0.5, pos.y + 1.62, pos.z + 0.5)
-          		fun isGoal(pos: BlockPos): Boolean {
-          			val eye = eyeAt(pos)
-          			return centers.any { eye.distanceToSqr(it) <= reachSq }
-          		}
-          		fun estimate(pos: BlockPos) = maxOf(0.0, eyeAt(pos).distanceTo(middle) - spread - reach)
-
-          		val open = java.util.PriorityQueue<Node>(compareBy { it.cost + it.estimate })
-          		val best = HashMap<BlockPos, Double>()
-          		open.add(Node(start, 0.0, estimate(start), null))
-          		best[start] = 0.0
-          		var expanded = 0
-          		while (open.isNotEmpty() && expanded < 3000) {
-          			val node = open.poll()
-          			if (node.cost > (best[node.pos] ?: Double.MAX_VALUE)) continue
-          			if (node.parent != null && isGoal(node.pos)) {
-          				val result = mutableListOf<BlockPos>()
-          				var n: Node? = node
-          				while (n?.parent != null) {
-          					result.add(n.pos)
-          					n = n.parent
-          				}
-          				return result.reversed()
-          			}
-          			expanded++
-          			for ((next, step) in neighbors(node.pos)) {
-          				val cost = node.cost + step
-          				if (cost > maxCost || cost >= (best[next] ?: Double.MAX_VALUE)) continue
-          				best[next] = cost
-          				open.add(Node(next, cost, estimate(next), node))
-          			}
-          		}
-          		return null
-          	}
-
-          	private fun startWalk(route: List<BlockPos>, point: Point) {
-          		release()
-          		path = route
-          		pathIndex = 0
-          		timer = 0
-          		stuckChecks = 0
-          		lastProgress = MC.player?.position()
-          		phase = Phase.WALK
-          		say("${label(point)}: walking ${route.size} blocks")
-          	}
-
-          	/**
-          	 * A node counts as reached when we stand on it, or when we are close and already past it in the
-          	 * direction of the next one. Without the second rule a sprint that misses the centre by half a
-          	 * block turns the camera all the way round to go back for it.
-          	 */
-          	private fun reached(player: LocalPlayer, index: Int): Boolean {
-          		val node = path[index]
-          		val dx = player.x - (node.x + 0.5)
-          		val dz = player.z - (node.z + 0.5)
-          		if (kotlin.math.abs(player.y - node.y) >= 1.0) return false
-          		if (Math.hypot(dx, dz) < 0.45) return true
-          		val next = path.getOrNull(index + 1) ?: return false
-          		val ax = (next.x - node.x).toDouble()
-          		val az = (next.z - node.z).toDouble()
-          		return Math.hypot(dx, dz) < 1.3 && dx * ax + dz * az > 0
-          	}
-
-          	/** A spot about 2.5 blocks ahead on the path, so the camera follows the path's line, not every block. */
-          	private fun lookAhead(player: LocalPlayer): BlockPos {
-          		var index = pathIndex
-          		while (index < path.size - 1) {
-          			val node = path[index]
-          			if (Math.hypot(node.x + 0.5 - player.x, node.z + 0.5 - player.z) >= 2.5) break
-          			// Do not look past a step up or down, or around a corner we have not reached yet.
-          			val next = path[index + 1]
-          			if (next.y != node.y) break
-          			index++
-          		}
-          		return path[index]
-          	}
-
-          	private fun walkFailed(reason: String) {
-          		walkFailures++
-          		say("walking failed ($reason), planning again")
-          		release()
-          		path = listOf()
-          		phase = Phase.PLAN
-          	}
-
-          	private fun walk() {
-          		val player = MC.player ?: return
-          		val options = MC.instance.options
-          		timer++
-          		while (pathIndex < path.size && reached(player, pathIndex)) pathIndex++
-          		if (pathIndex >= path.size) {
-          			releaseMove()
-          			aimTarget = null
-          			if (player.onGround()) {
-          				path = listOf()
-          				arrived()
-          			}
-          			return
-          		}
-          		val node = path[pathIndex]
-          		val ahead = lookAhead(player)
-          		// Level with our eyes, so the view does not tip up and down on every step.
-          		val look = Vec3(ahead.x + 0.5, player.eyePosition.y, ahead.z + 0.5)
-          		val farEnough = Math.hypot(look.x - player.x, look.z - player.z) > 0.8
-          		// Right on top of the last node there is no direction to look in; keep the current one.
-          		aimTarget = if (farEnough) look else null
-          		val yawOff = if (farEnough) kotlin.math.abs(aimDelta(player, look).x) else 0f
-          		// Turn first for sharp corners, and only sprint when heading almost straight at it.
-          		hold(options.keyUp, yawOff < 45f)
-          		hold(options.keySprint, yawOff < 15f && !options.toggleSprint().get())
-          		val horizontal = Math.hypot(node.x + 0.5 - player.x, node.z + 0.5 - player.z)
-          		hold(options.keyJump, node.y > player.y + 0.5 && horizontal < 1.5 && player.onGround())
-
-          		if (player.y < node.y - 2.5) return walkFailed("fell off the path")
-          		if (timer % 20 == 0) {
-          			val before = lastProgress
-          			lastProgress = player.position()
-          			if (before != null && before.distanceTo(player.position()) < 0.3) {
-          				if (++stuckChecks >= 2) return walkFailed("stuck")
-          			} else {
-          				stuckChecks = 0
-          			}
-          		}
-          		if (timer > path.size * 12 + 60) walkFailed("took too long")
           	}
 
           	// ---------------------------------------------------------------- etherwarp
@@ -3694,8 +3451,7 @@ jobs:
           sub(gui, "top + 230,", "top + 252,")
           sub(gui, "226.0..242.0", "248.0..264.0")
           sub(gui, 'Row("Repeat Route", { flag(miner.repeat) })', 'Row("Change Server When Done", { flag(miner.repeat) })')
-          sub(gui, '\t\tRow("Glazed Terracotta", { flag(miner.glazed) }) { miner.glazed = !miner.glazed },\n',
-              '\t\tRow("Walk Short Distances", { flag(miner.walk) }) { miner.walk = !miner.walk },\n')
+          sub(gui, '\t\tRow("Glazed Terracotta", { flag(miner.glazed) }) { miner.glazed = !miner.glazed },\n', '')
 
           sub("src/main/kotlin/features/world/AutoRefuel.kt", "TerracottaMiner starts and ticks it.", "UmberMiner starts and ticks it.")
 
@@ -3719,10 +3475,6 @@ jobs:
               ".slot.description": "Slot (1-9) with the drill you mine with.",
               ".follow-route": "Follow Route",
               ".follow-route.description": "Runs /warp base and visits the m points of the route (umber veins), quickest first. Mines as soon as umber is in reach, without standing exactly on the point. Off: mines umber in reach where you stand.",
-              ".walk": "Walk Short Distances",
-              ".walk.description": "Walks to veins that are close instead of etherwarping. Etherwarps when the walk is too long or blocked. Off: moves by etherwarp only.",
-              ".walk-distance": "Max Walking Distance",
-              ".walk-distance.description": "Longest walk in blocks before it etherwarps instead.",
               ".vein-radius": "Vein Size",
               ".vein-radius.description": "Blocks around an m point that belong to its vein. Umber outside every vein is never mined while following the route.",
               ".vein-cooldown": "Vein Regrow Time (s)",
@@ -3743,7 +3495,7 @@ jobs:
               ".route-v2": "Route",
               ".route-v2.description": "x,y,z,m,w separated by ; where m marks a vein. Points without m are used as etherwarp stops on the way. (w is no longer used: see Will-o'-wisp Slot.)",
               ".arrive-delay": "Delay After Arriving (ms)",
-              ".arrive-delay.description": "Wait after walking or an etherwarp before looking for umber. Steps of 50 ms.",
+              ".arrive-delay.description": "Wait after an etherwarp before looking for blocks to mine. Steps of 50 ms.",
               ".warp-delay": "Delay Before Etherwarp (ms)",
               ".warp-delay.description": "Sneak this long before aiming. At least 100.",
               ".leave-delay": "Delay Before Leaving (ms)",
@@ -3753,7 +3505,7 @@ jobs:
               ".player-warp": "Player Warp",
               ".player-warp.description": "If another player stays within the 10x10 area around you for 4 seconds, changes server (/is, then /warp base) and plans again. Players already there when /warp base or /is lands are ignored. Without Follow Route, or after 5 changes in 10 minutes, stops and runs /warp home instead.",
               ".macro-check": "Macro Checking",
-              ".macro-check.description": "If the server unexpectedly teleports or rotates you, turns the miner off, alerts you and runs /warp home. Small position fixes while walking are ignored.",
+              ".macro-check.description": "If the server unexpectedly teleports or rotates you, turns the miner off, alerts you and runs /warp home.",
               ".auto-refuel": "Auto Refuel",
               ".auto-refuel.description": "When the drill in the mining slot runs low, calls Jotraeline on your Abiphone and adds a Volta, then mines again. Needs the miner on.",
               ".refuel-below": "Refuel Below",
@@ -3769,7 +3521,7 @@ jobs:
               "- New: LowballHelper, UmberMiner, AutoRefuel, UmberServerMovePatch (mixin).\n")
           sub(note, "- Terracotta Miner, player warp, macro checking and auto refuel ported from DanClient (CC0).\n",
               "- Umber Miner (first written as Terracotta Miner), player warp, macro checking and auto refuel ported from DanClient (CC0).\n"
-              "- Umber Miner picks the next vein from the route's m points by travel time, walks short distances (A*) and etherwarps long ones.\n")
+              "- Umber Miner picks the next vein from the route's m points by travel time and moves by etherwarp only.\n")
           PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
