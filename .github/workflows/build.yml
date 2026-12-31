@@ -2303,8 +2303,18 @@ jobs:
           object UmberMiner {
           	private const val DEFAULT_ROUTE = "-7,151,243; 18,149,269; 21,144,276,m,w; 25,150,292,m; 7,145,324,m,w; 9,147,336,m; 5,146,349,m; -9,145,365,m,w; -26,129,367,m,w; -1,130,338; 20,122,352,m,w; 24,122,361,m; 32,121,357,m; 45,119,375,m,w; 40,119,372,m; 59,119,360,m; 83,149,347,m,w; 102,150,334,m; 93,150,326,m; 69,150,325,m; 72,152,321,m; 79,146,310,m; 104,153,287,m"
 
-          	/** Blocks that drop Umber in the Glacite Tunnels and Mineshafts. */
-          	private val umberBlocks = setOf("terracotta", "brown_terracotta", "red_sandstone", "smooth_red_sandstone", "cut_red_sandstone")
+          	/** Diamond spots in the Royal Mines (Dwarven Mines), from ShatteredAlloy's Skytils waypoints. */
+          	private const val DIAMOND_ROUTE = "159,145,36,m; 149,128,40,m; 148,128,43,m; 126,134,45,m; 119,136,48,m; 144,128,43,m; 160,142,35,m; 152,128,41,m; 121,138,48,m; 123,135,47,m; 156,144,34,m; 164,143,38,m; 121,136,47,m; 129,134,45,m; 165,140,38,m; 131,132,46,m; 161,141,38,m; 124,134,49,m; 154,128,38,m; 127,136,47,m; 142,128,46,m"
+
+          	/** What the miner mines, each with its own route. */
+          	enum class Target(val label: String, val blocks: Set<String>) : net.minecraft.util.StringRepresentable {
+          		/** Glacite Tunnels and Mineshafts. */
+          		UMBER("Umber", setOf("terracotta", "brown_terracotta", "red_sandstone", "smooth_red_sandstone", "cut_red_sandstone")),
+          		/** Dwarven Diamond (ore) and Pure Diamond (block) in the Royal Mines. */
+          		DIAMOND("Diamond", setOf("diamond_ore", "deepslate_diamond_ore", "diamond_block"));
+
+          		override fun getSerializedName() = name
+          	}
 
           	/** Etherwarp range in blocks: 57, plus one per Transmission Tuner up to 61. */
           	private val warpRange get() = TConfig.warpRange.toDouble()
@@ -2312,6 +2322,7 @@ jobs:
           	@Config
           	object TConfig : ManagedConfig("umber-miner", Category.MINING) {
           		var enabled by toggle("enabled") { false }
+          		var target by choice("target") { Target.UMBER }
           		var slot by integer("slot", 1, 9) { 1 }
           		var followRoute by toggle("follow-route") { true }
           		var walk by toggle("walk") { false }
@@ -2323,6 +2334,8 @@ jobs:
           		var wispSlot by integer("wisp-slot", 0, 9) { 0 }
           		var repeat by toggle("repeat") { true }
           		val route by string("route-v2") { DEFAULT_ROUTE }
+          		val diamondRoute by string("diamond-route") { DIAMOND_ROUTE }
+          		val diamondWarp by string("diamond-warp") { "" }
           		val arriveDelay by string("arrive-delay") { "0" }
           		val warpDelay by string("warp-delay") { "250" }
           		val leaveDelay by string("leave-delay") { "500" }
@@ -2335,6 +2348,17 @@ jobs:
           	}
 
           	private enum class Phase { IDLE, WARP, ISLAND, PLAN, WALK, ETHERWARP, WISP, MINE }
+
+          	private val routeText get() = if (TConfig.target == Target.DIAMOND) TConfig.diamondRoute else TConfig.route
+
+          	/** The command that brings us to the route, or null to start right where we stand. */
+          	private val startWarp: String?
+          		get() = if (TConfig.target == Target.DIAMOND) TConfig.diamondWarp.trim().removePrefix("/").ifBlank { null }
+          		else "warp base"
+
+          	/** Target the current run was planned for; switching it in the GUI starts over. */
+          	private var activeTarget: Target? = null
+          	private var waitingSaid = false
 
           	private class Point(val pos: BlockPos, val mine: Boolean, val wisp: Boolean)
 
@@ -2496,7 +2520,7 @@ jobs:
           		TConfig.markDirty()
           	}
 
-          	private fun say(text: String) = MC.sendChat(Component.literal("[Umber] $text"))
+          	private fun say(text: String) = MC.sendChat(Component.literal("[${TConfig.target.label}] $text"))
 
           	@Subscribe
           	fun onCommand(event: CommandEvent.SubCommand) {
@@ -2586,6 +2610,7 @@ jobs:
           		emptyCycles = 0
           		phase = Phase.IDLE
           		waitTicks = 0
+          		waitingSaid = false
           		target = null
           		skipped.clear()
           		vein = null
@@ -2646,8 +2671,12 @@ jobs:
           	private fun changeServer(name: String) {
           		val now = System.currentTimeMillis()
           		while (swapTimes.isNotEmpty() && now - swapTimes.first() > 600_000) swapTimes.removeFirst()
-          		if (!TConfig.followRoute || swapTimes.size >= 5) {
-          			val why = if (TConfig.followRoute) "5 server changes in 10 minutes" else "Follow Route is off"
+          		if (!TConfig.followRoute || startWarp == null || swapTimes.size >= 5) {
+          			val why = when {
+          				!TConfig.followRoute -> "Follow Route is off"
+          				startWarp == null -> "no start command to come back with"
+          				else -> "5 server changes in 10 minutes"
+          			}
           			disable("off ($name stayed nearby, $why), running /warp home")
           			MC.sendCommand("warp home")
           			return
@@ -2762,8 +2791,14 @@ jobs:
           			if (mineNearby()) idleSaid = false
           			else if (!idleSaid) {
           				idleSaid = true
-          				say("no umber in reach")
+          				say("no ${TConfig.target.label.lowercase()} in reach")
           			}
+          			return
+          		}
+
+          		if (phase != Phase.IDLE && activeTarget != TConfig.target) {
+          			stop()
+          			say("target changed, starting over")
           			return
           		}
 
@@ -2774,13 +2809,15 @@ jobs:
 
           		when (phase) {
           			Phase.IDLE -> {
-          				points = parseRoute(TConfig.route) ?: return disable("the route setting is invalid or has no m points")
+          				points = parseRoute(routeText) ?: return disable("the route setting is invalid or has no m points")
+          				activeTarget = TConfig.target
           				release()
           				resetVein()
-          				sendWarp(Phase.WARP, "warp base")
+          				val warp = startWarp
+          				if (warp == null) phase = Phase.PLAN else sendWarp(Phase.WARP, warp)
           			}
 
-          			Phase.WARP -> if (warpFinished("/warp base", points.first().pos)) {
+          			Phase.WARP -> if (warpFinished("/${startWarp ?: "warp"}", points.first().pos)) {
           				val from = swapFromServer
           				val current = SBData.locraw?.server
           				if (from != null && from == current && ++swapTries < 3) {
@@ -2872,7 +2909,7 @@ jobs:
 
           	private fun isUmber(pos: BlockPos): Boolean {
           		val world = MC.world ?: return false
-          		return BuiltInRegistries.BLOCK.getKey(world.getBlockState(pos).block).path in umberBlocks
+          		return BuiltInRegistries.BLOCK.getKey(world.getBlockState(pos).block).path in TConfig.target.blocks
           	}
 
           	private fun inVein(point: Point, pos: BlockPos): Boolean {
@@ -2925,11 +2962,18 @@ jobs:
           	}
 
           	private fun noVeinLeft() {
-          		if (!TConfig.repeat) return disable("no umber vein left to visit")
-          		if (++emptyCycles > 3) return disable("4 servers in a row without reaching any vein, check the route")
-          		say("no vein ready, changing server")
           		release()
-          		sendWarp(Phase.ISLAND, "is")
+          		if (TConfig.repeat && startWarp != null) {
+          			if (++emptyCycles > 3) return disable("4 servers in a row without reaching any vein, check the route")
+          			say("no vein ready, changing server")
+          			sendWarp(Phase.ISLAND, "is")
+          			return
+          		}
+          		if (!waitingSaid) {
+          			waitingSaid = true
+          			say("no vein ready, waiting for them to grow back")
+          		}
+          		waitTicks = 20
           	}
 
           	private fun plan() {
@@ -2973,6 +3017,7 @@ jobs:
 
           	private fun startMine() {
           		emptyCycles = 0
+          		waitingSaid = false
           		timer = 0
           		target = null
           		phase = Phase.MINE
@@ -3568,6 +3613,16 @@ jobs:
           sub(gui, "import moe.nea.firmament.features.world.TerracottaMiner\n", "import moe.nea.firmament.features.world.UmberMiner\n")
           sub(gui, "private val miner = TerracottaMiner.TConfig", "private val miner = UmberMiner.TConfig")
           sub(gui, 'Row("Terracotta Miner",', 'Row("Umber Miner",')
+          sub(gui, '\t\tRow("Follow Route",',
+              '\t\tRow("Target", { miner.target.label }) {\n'
+              '\t\t\tminer.target = UmberMiner.Target.entries[(miner.target.ordinal + 1) % UmberMiner.Target.entries.size]\n'
+              '\t\t},\n'
+              '\t\tRow("Follow Route",')
+          # One more row on the Mining tab: taller panel.
+          sub(gui, "maxOf(4, height / 2 - 122)", "maxOf(4, height / 2 - 133)")
+          sub(gui, "top + 244,", "top + 266,")
+          sub(gui, "top + 230,", "top + 252,")
+          sub(gui, "226.0..242.0", "248.0..264.0")
           sub(gui, 'Row("Repeat Route", { flag(miner.repeat) })', 'Row("Change Server When Done", { flag(miner.repeat) })')
           sub(gui, '\t\tRow("Glazed Terracotta", { flag(miner.glazed) }) { miner.glazed = !miner.glazed },\n',
               '\t\tRow("Walk Short Distances", { flag(miner.walk) }) { miner.walk = !miner.walk },\n')
@@ -3581,7 +3636,15 @@ jobs:
           umber = {
               "": "Umber Miner",
               ".enabled": "Enable Umber Miner",
-              ".enabled.description": "Aims at and mines umber blocks (terracotta, brown terracotta, red sandstone) within reach. Turns off when you change worlds.",
+              ".enabled.description": "Aims at and mines the target's blocks within reach. Turns off when you change worlds.",
+              ".target": "Target",
+              ".target.description": "Umber: terracotta, brown terracotta and red sandstone in the Glacite Tunnels, from /warp base. Diamond: diamond ore and blocks in the Royal Mines. Each has its own route.",
+              ".target.choice.umber": "Umber",
+              ".target.choice.diamond": "Diamond",
+              ".diamond-route": "Diamond Route",
+              ".diamond-route.description": "Route used with the Diamond target, same format as Route.",
+              ".diamond-warp": "Diamond Start Command",
+              ".diamond-warp.description": "Command that brings you to the diamond route, for example warp forge. Empty: start where you stand (no server changes then).",
               ".slot": "Hotbar Slot",
               ".slot.description": "Slot (1-9) with the drill you mine with.",
               ".follow-route": "Follow Route",
@@ -3600,7 +3663,7 @@ jobs:
               ".wisp-slot": "Wisp Item Slot",
               ".wisp-slot.description": "Right clicks this slot when arriving at a vein marked w. 0 skips it.",
               ".repeat": "Change Server When Done",
-              ".repeat.description": "When no vein is ready, runs /is and starts again from /warp base. Off: stops instead.",
+              ".repeat.description": "When no vein is ready, runs /is and starts again with the start command. Off, or without a start command: waits for the veins to grow back.",
               ".route-v2": "Route",
               ".route-v2.description": "x,y,z,m,w separated by ; where m marks an umber vein and w uses the wisp slot there. Points without m are used as etherwarp stops on the way.",
               ".arrive-delay": "Delay After Arriving (ms)",
